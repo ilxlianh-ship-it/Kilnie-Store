@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
+import { BoutiqueImage } from '../components/BoutiqueImage';
 import { Trash2, Plus, Minus, ArrowRight, ShoppingBag, Tag } from 'lucide-react';
 
 export const CartPage: React.FC = () => {
@@ -14,16 +15,18 @@ export const CartPage: React.FC = () => {
     setDiscountCode,
     appliedDiscount,
     setAppliedDiscount,
-    applyDiscount
+    applyDiscount,
+    t
   } = useStore();
 
   const [calc, setCalc] = useState<{
-    subtotal: number;
-    discount: number;
-    shipping: number;
-    tax: number;
-    total: number;
-  }>({ subtotal: 0, discount: 0, shipping: 0, tax: 0, total: 0 });
+    subtotalUSD: number;
+    discountUSD: number;
+    shippingUSD: number;
+    shippingEstimated?: boolean;
+    taxUSD: number;
+    totalUSD: number;
+  }>({ subtotalUSD: 0, discountUSD: 0, shippingUSD: 0, taxUSD: 0, totalUSD: 0 });
 
   useEffect(() => {
     fetch('/api/cart/calculate', {
@@ -42,15 +45,15 @@ export const CartPage: React.FC = () => {
         <div className="w-20 h-20 mx-auto bg-[#F7DDE8] rounded-full flex items-center justify-center text-[#34313A]">
           <ShoppingBag className="w-10 h-10" />
         </div>
-        <h1 className="font-serif text-3xl font-normal">Your Shopping Bag is Empty</h1>
+        <h1 className="font-serif text-3xl font-normal">{t('cart_empty')}</h1>
         <p className="text-sm text-[#85808A] max-w-md mx-auto">
-          Explore our collection of coquette hoodies, embroidered sweatshirts, and soft satin accessories.
+          {t('cart_empty_desc')}
         </p>
         <button
           onClick={() => navigate('shop')}
           className="px-8 py-3.5 bg-[#34313A] text-white rounded-full text-sm font-medium hover:bg-black transition-colors"
         >
-          Explore Collection
+          {t('cart_start_shopping')}
         </button>
       </div>
     );
@@ -58,10 +61,11 @@ export const CartPage: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-10">
-      <h1 className="font-serif text-3xl sm:text-4xl font-normal">Shopping Bag ({cart.reduce((s, i) => s + i.quantity, 0)})</h1>
+      <h1 className="font-serif text-3xl sm:text-4xl font-normal">
+        {t('cart_title')} ({cart.reduce((s, i) => s + i.quantity, 0)})
+      </h1>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-12">
-        {/* Cart items list */}
         <div className="lg:col-span-8 space-y-4">
           {cart.map((item, idx) => (
             <div
@@ -69,15 +73,18 @@ export const CartPage: React.FC = () => {
               className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-6 bg-white rounded-3xl border border-[#F2C6D8]/30 shadow-xs"
             >
               <div className="flex items-center gap-4">
-                <img
+                <BoutiqueImage
                   src={item.product.images[0]}
                   alt={item.product.name}
-                  className="w-24 h-28 object-cover rounded-2xl bg-[#FFFCF7]"
+                  fallbackLabel="KILNIE"
+                  compact
+                  className="w-24 h-28 object-cover rounded-2xl bg-[#FFFCF7] shrink-0"
+                  placeholderClassName="w-24 h-28 rounded-2xl border border-[#F2C6D8]/30 shrink-0"
                 />
                 <div>
                   <h3 className="font-serif font-medium text-lg">{item.product.name}</h3>
                   <p className="text-xs text-[#85808A] mt-1">
-                    Color: <span className="font-medium text-[#34313A]">{item.color}</span> | Size: <span className="font-medium text-[#34313A]">{item.size}</span>
+                    {t('product_color')}: <span className="font-medium text-[#34313A]">{item.color}</span> | {t('product_size')}: <span className="font-medium text-[#34313A]">{item.size}</span>
                   </p>
                   <p className="font-semibold text-base mt-2">{formatPrice(item.product.price)}</p>
                 </div>
@@ -112,18 +119,16 @@ export const CartPage: React.FC = () => {
           ))}
         </div>
 
-        {/* Order Summary Sidebar */}
         <div className="lg:col-span-4">
           <div className="bg-white p-8 rounded-3xl border border-[#F2C6D8]/40 shadow-lg space-y-6 sticky top-28">
             <h3 className="font-serif text-xl font-medium">Order Summary</h3>
 
-            {/* Promo code */}
             <div className="flex gap-2">
               <div className="relative flex-1">
                 <Tag className="absolute left-3.5 top-3 w-4 h-4 text-[#85808A]" />
                 <input
                   type="text"
-                  placeholder="Promo code (PASTEL10)"
+                  placeholder="Promo code (KILNIE10)"
                   value={discountCode}
                   onChange={(e) => setDiscountCode(e.target.value)}
                   className="w-full pl-10 pr-3 py-2.5 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-xs uppercase focus:outline-none focus:border-[#34313A]"
@@ -146,28 +151,26 @@ export const CartPage: React.FC = () => {
 
             <div className="space-y-3 text-sm text-[#85808A] border-t border-stone-100 pt-4">
               <div className="flex justify-between">
-                <span>Subtotal</span>
-                <span className="font-medium text-[#34313A]">{formatPrice(calc.subtotal || 0)}</span>
+                <span>{t('cart_subtotal')}</span>
+                <span className="font-medium text-[#34313A]">{formatPrice(calc.subtotalUSD || 0)}</span>
               </div>
-              {calc.discount > 0 && (
+              {calc.discountUSD > 0 && (
                 <div className="flex justify-between text-emerald-600 font-medium">
-                  <span>Discount</span>
-                  <span>-{formatPrice(calc.discount)}</span>
+                  <span>{t('cart_discount')}</span>
+                  <span>-{formatPrice(calc.discountUSD)}</span>
                 </div>
               )}
               <div className="flex justify-between">
-                <span>Estimated Shipping</span>
+                <span>{t('cart_shipping')}</span>
                 <span className="font-medium text-[#34313A]">
-                  {calc.shipping === 0 ? 'Free (Over $75)' : formatPrice(calc.shipping || 5.99)}
+                  {calc.shippingEstimated
+                    ? (calc.shippingUSD === 0 ? t('cart_shipping_free') : formatPrice(calc.shippingUSD))
+                    : t('cart_shipping_calc')}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span>Estimated Taxes</span>
-                <span className="font-medium text-[#34313A]">{formatPrice(calc.tax || 0)}</span>
-              </div>
               <div className="flex justify-between pt-4 border-t border-stone-100 text-lg font-medium text-[#34313A]">
-                <span>Total</span>
-                <span className="font-serif text-2xl font-normal">{formatPrice(calc.total || calc.subtotal)}</span>
+                <span>{t('cart_total')}</span>
+                <span className="font-serif text-2xl font-normal">{formatPrice(calc.totalUSD || calc.subtotalUSD)}</span>
               </div>
             </div>
 
@@ -175,7 +178,7 @@ export const CartPage: React.FC = () => {
               onClick={() => navigate('checkout')}
               className="w-full py-4 bg-[#F7DDE8] hover:bg-[#F2C6D8] text-[#34313A] font-semibold rounded-full shadow-md transition-colors flex items-center justify-center gap-2"
             >
-              Proceed to Secure Checkout <ArrowRight className="w-4 h-4" />
+              {t('cart_checkout')} <ArrowRight className="w-4 h-4" />
             </button>
           </div>
         </div>

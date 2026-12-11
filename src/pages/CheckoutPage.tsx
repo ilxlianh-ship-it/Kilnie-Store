@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
-import { ShieldCheck, Lock, ArrowRight, CreditCard } from 'lucide-react';
+import { Lock, CreditCard, AlertCircle, Truck } from 'lucide-react';
 
 export const CheckoutPage: React.FC = () => {
-  const { cart, currency, formatPrice, navigate, appliedDiscount, currentUser, showToast } = useStore();
+  const { cart, currency, language, formatPrice, navigate, appliedDiscount, currentUser, showToast, t } = useStore();
 
   const [email, setEmail] = useState(currentUser?.email || '');
   const [firstName, setFirstName] = useState(currentUser?.firstName || '');
@@ -15,39 +15,75 @@ export const CheckoutPage: React.FC = () => {
   const [phone, setPhone] = useState(currentUser?.addresses[0]?.phone || '');
 
   const [calc, setCalc] = useState<{
-    subtotal: number;
-    discount: number;
-    shipping: number;
-    tax: number;
-    total: number;
-  }>({ subtotal: 0, discount: 0, shipping: 0, tax: 0, total: 0 });
+    subtotalUSD: number;
+    discountUSD: number;
+    shippingUSD: number;
+    shippingEstimated?: boolean;
+    taxUSD: number;
+    totalUSD: number;
+  }>({ subtotalUSD: 0, discountUSD: 0, shippingUSD: 0, taxUSD: 0, totalUSD: 0 });
 
   const [loading, setLoading] = useState(false);
+  const [estimatingShipping, setEstimatingShipping] = useState(false);
+  const [gatewayNotice, setGatewayNotice] = useState('');
+
+  const recalculateTotals = (includeRecipient = false) => {
+    const bodyPayload: any = {
+      items: cart,
+      currency,
+      discountCode: appliedDiscount
+    };
+    if (includeRecipient && addressLine && city && postalCode && country) {
+      bodyPayload.shippingRecipient = { addressLine, city, postalCode, country };
+    }
+    if (includeRecipient) setEstimatingShipping(true);
+
+    fetch('/api/cart/calculate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyPayload)
+    })
+      .then(res => res.json())
+      .then(data => {
+        setCalc(data);
+        setEstimatingShipping(false);
+      })
+      .catch(err => {
+        console.error(err);
+        setEstimatingShipping(false);
+      });
+  };
 
   useEffect(() => {
     if (cart.length === 0) {
       navigate('shop');
       return;
     }
-
-    fetch('/api/cart/calculate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: cart, currency, discountCode: appliedDiscount })
-    })
-      .then(res => res.json())
-      .then(data => setCalc(data))
-      .catch(err => console.error(err));
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('cancelled') === 'true') {
+      setGatewayNotice(
+        language === 'fr'
+          ? 'Le paiement a été annulé. Vous pouvez vérifier vos informations et réessayer.'
+          : 'Your payment session was cancelled. You may review your details and try again.'
+      );
+    }
+    recalculateTotals(false);
   }, [cart, currency, appliedDiscount]);
 
   const handleSubmitCheckout = (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !firstName || !lastName || !addressLine || !city || !postalCode || !country) {
-      showToast('Please fill in all required shipping and contact fields.', 'error');
+      showToast(
+        language === 'fr'
+          ? 'Veuillez remplir tous les champs requis.'
+          : 'Please fill in all required shipping and contact fields.',
+        'error'
+      );
       return;
     }
 
     setLoading(true);
+    setGatewayNotice('');
 
     const shippingAddress = {
       fullName: `${firstName} ${lastName}`,
@@ -69,17 +105,19 @@ export const CheckoutPage: React.FC = () => {
         shippingAddress,
         customerEmail: email,
         currency,
+        language,
         discountCode: appliedDiscount
       })
     })
       .then(res => res.json())
       .then(data => {
         setLoading(false);
-        if (data.success) {
-          // Redirect to checkout success / payment verification
+        if (data.success && data.checkoutUrl) {
           window.location.href = data.checkoutUrl;
         } else {
-          showToast(data.error || 'Checkout initiation failed.', 'error');
+          const msg = data.error || 'Checkout initiation failed.';
+          setGatewayNotice(msg);
+          showToast(msg, 'error');
         }
       })
       .catch(err => {
@@ -94,21 +132,31 @@ export const CheckoutPage: React.FC = () => {
       <div className="max-w-3xl mx-auto space-y-8">
         <div className="text-center space-y-2">
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full">
-            <Lock className="w-3.5 h-3.5" /> 256-Bit Encrypted Secure Checkout
+            <Lock className="w-3.5 h-3.5" /> {t('checkout_badge')}
           </div>
-          <h1 className="font-serif text-3xl sm:text-4xl font-normal">Complete Your Order</h1>
+          <h1 className="font-serif text-3xl sm:text-4xl font-normal">{t('checkout_title')}</h1>
         </div>
+
+        {gatewayNotice && (
+          <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-sm text-amber-900">
+            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Checkout Notice</p>
+              <p className="text-xs mt-1">{gatewayNotice}</p>
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleSubmitCheckout} className="space-y-8 bg-white p-8 sm:p-10 rounded-3xl border border-[#F2C6D8]/40 shadow-xl">
           {/* Contact Information */}
           <div className="space-y-4">
-            <h3 className="font-serif text-xl font-medium border-b border-stone-100 pb-3">1. Contact Information</h3>
+            <h3 className="font-serif text-xl font-medium border-b border-stone-100 pb-3">{t('checkout_contact')}</h3>
             <div>
-              <label className="block text-xs font-semibold text-[#85808A] uppercase mb-1">Email Address</label>
+              <label className="block text-xs font-semibold text-[#85808A] uppercase mb-1">Email</label>
               <input
                 type="email"
                 required
-                placeholder="sophie.laurent@example.com"
+                placeholder="you@example.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full px-4 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-sm focus:outline-none focus:border-[#34313A]"
@@ -118,7 +166,7 @@ export const CheckoutPage: React.FC = () => {
 
           {/* Shipping Address */}
           <div className="space-y-4">
-            <h3 className="font-serif text-xl font-medium border-b border-stone-100 pb-3">2. Shipping Address</h3>
+            <h3 className="font-serif text-xl font-medium border-b border-stone-100 pb-3">{t('checkout_shipping')}</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-[#85808A] uppercase mb-1">First Name</label>
@@ -147,7 +195,7 @@ export const CheckoutPage: React.FC = () => {
               <input
                 type="text"
                 required
-                placeholder="14 Rue de la Paix"
+                placeholder="Street address"
                 value={addressLine}
                 onChange={(e) => setAddressLine(e.target.value)}
                 className="w-full px-4 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-sm focus:outline-none focus:border-[#34313A]"
@@ -160,7 +208,7 @@ export const CheckoutPage: React.FC = () => {
                 <input
                   type="text"
                   required
-                  placeholder="Paris"
+                  placeholder="City"
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
                   className="w-full px-4 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-sm focus:outline-none focus:border-[#34313A]"
@@ -171,7 +219,7 @@ export const CheckoutPage: React.FC = () => {
                 <input
                   type="text"
                   required
-                  placeholder="75001"
+                  placeholder="Postal code"
                   value={postalCode}
                   onChange={(e) => setPostalCode(e.target.value)}
                   className="w-full px-4 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-sm focus:outline-none focus:border-[#34313A]"
@@ -188,21 +236,35 @@ export const CheckoutPage: React.FC = () => {
                   <option value="United States">United States</option>
                   <option value="United Kingdom">United Kingdom</option>
                   <option value="Canada">Canada</option>
+                  <option value="Belgium">Belgium</option>
+                  <option value="Switzerland">Switzerland</option>
+                  <option value="Germany">Germany</option>
                   <option value="Senegal">Senegal</option>
                   <option value="Ivory Coast">Ivory Coast</option>
                 </select>
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-[#85808A] uppercase mb-1">Phone Number (For Shipping Updates)</label>
-              <input
-                type="tel"
-                placeholder="+33 6 12 34 56 78"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                className="w-full px-4 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-sm focus:outline-none focus:border-[#34313A]"
-              />
+            <div className="flex flex-col sm:flex-row gap-4 items-end">
+              <div className="flex-1 w-full">
+                <label className="block text-xs font-semibold text-[#85808A] uppercase mb-1">Phone Number</label>
+                <input
+                  type="tel"
+                  placeholder="+1 555 000 0000"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  className="w-full px-4 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-sm focus:outline-none focus:border-[#34313A]"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={estimatingShipping || !addressLine || !city || !postalCode}
+                onClick={() => recalculateTotals(true)}
+                className="inline-flex items-center gap-2 px-5 py-3 bg-[#FFFCF7] border border-[#F2C6D8] rounded-xl text-xs font-semibold hover:bg-[#F7DDE8]/40 disabled:opacity-50"
+              >
+                <Truck className="w-4 h-4" />
+                {estimatingShipping ? '...' : t('checkout_estimate_shipping')}
+              </button>
             </div>
           </div>
 
@@ -211,22 +273,26 @@ export const CheckoutPage: React.FC = () => {
             <h4 className="font-serif text-lg font-medium">Order Total Summary</h4>
             <div className="space-y-2 text-sm text-[#85808A]">
               <div className="flex justify-between">
-                <span>Items Subtotal ({cart.reduce((s, i) => s + i.quantity, 0)})</span>
-                <span className="font-medium text-[#34313A]">{formatPrice(calc.subtotal || 0)}</span>
+                <span>{t('cart_subtotal')} ({cart.reduce((s, i) => s + i.quantity, 0)})</span>
+                <span className="font-medium text-[#34313A]">{formatPrice(calc.subtotalUSD || 0)}</span>
               </div>
-              {calc.discount > 0 && (
+              {calc.discountUSD > 0 && (
                 <div className="flex justify-between text-emerald-600">
-                  <span>Discount</span>
-                  <span>-{formatPrice(calc.discount)}</span>
+                  <span>{t('cart_discount')}</span>
+                  <span>-{formatPrice(calc.discountUSD)}</span>
                 </div>
               )}
               <div className="flex justify-between">
-                <span>Shipping</span>
-                <span className="font-medium text-[#34313A]">{calc.shipping === 0 ? 'Free' : formatPrice(calc.shipping || 5.99)}</span>
+                <span>{t('cart_shipping')}</span>
+                <span className="font-medium text-[#34313A]">
+                  {calc.shippingEstimated
+                    ? (calc.shippingUSD === 0 ? t('cart_shipping_free') : formatPrice(calc.shippingUSD))
+                    : t('cart_shipping_calc')}
+                </span>
               </div>
               <div className="flex justify-between pt-3 border-t border-stone-200 text-base font-semibold text-[#34313A]">
-                <span>Total Payable</span>
-                <span className="font-serif text-2xl">{formatPrice(calc.total || calc.subtotal)}</span>
+                <span>{t('cart_total')}</span>
+                <span className="font-serif text-2xl">{formatPrice(calc.totalUSD || calc.subtotalUSD)}</span>
               </div>
             </div>
           </div>
@@ -236,7 +302,7 @@ export const CheckoutPage: React.FC = () => {
             disabled={loading}
             className="w-full py-4 bg-[#F7DDE8] hover:bg-[#F2C6D8] text-[#34313A] font-semibold rounded-full shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-50"
           >
-            {loading ? 'Processing Secure Payment...' : 'Proceed to SasPay & Pay'} <CreditCard className="w-5 h-5" />
+            {loading ? t('checkout_processing') : t('checkout_pay_btn')} <CreditCard className="w-5 h-5" />
           </button>
         </form>
       </div>

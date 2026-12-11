@@ -1,31 +1,47 @@
 import React, { useState } from 'react';
 import { useStore } from '../context/StoreContext';
-import { Mail, Sparkles, Send, CheckCircle2 } from 'lucide-react';
+import { EDITORIAL_ASSETS } from '../lib/editorialAssets';
+import { BoutiqueImage } from '../components/BoutiqueImage';
+import { Send, CheckCircle2 } from 'lucide-react';
 
 export const AboutPage: React.FC = () => {
+  const { language } = useStore();
   return (
     <div className="max-w-4xl mx-auto px-4 py-16 space-y-12">
       <div className="text-center space-y-4">
-        <span className="text-xs uppercase tracking-[0.25em] text-[#85808A] font-medium">Our Story</span>
-        <h1 className="font-serif text-4xl sm:text-5xl font-normal">About Pastel Dream</h1>
+        <span className="text-xs uppercase tracking-[0.25em] text-[#85808A] font-medium">
+          {language === 'fr' ? 'Notre Histoire' : 'Our Story'}
+        </span>
+        <h1 className="font-serif text-4xl sm:text-5xl font-normal">
+          {language === 'fr' ? 'À propos de KILNIE' : 'About KILNIE'}
+        </h1>
         <p className="text-sm sm:text-base text-[#85808A] max-w-2xl mx-auto leading-relaxed">
-          Born from a passion for soft luxury, coquette aesthetics, and sustainable fashion, Pastel Dream creates timeless aesthetic apparel designed to make you feel endlessly ethereal.
+          {language === 'fr'
+            ? 'Guidée par une esthétique douce, moderne et romantique, KILNIE imagine des essentiels intemporels pensés pour exprimer votre côté le plus tendre — Wear your little dream.'
+            : 'Guided by soft luxury, coquette aesthetics, and effortless minimalism, KILNIE designs timeless everyday garments made to express your softest side — Wear your little dream.'}
         </p>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-center">
-        <img
-          src="https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&q=80&w=800"
-          alt="About Pastel Dream"
+        <BoutiqueImage
+          src={EDITORIAL_ASSETS.whiteOversizedTee}
+          alt="About KILNIE"
           className="rounded-3xl shadow-xl w-full h-[400px] object-cover"
+          placeholderClassName="rounded-3xl shadow-xl w-full h-[400px]"
         />
         <div className="space-y-4">
-          <h3 className="font-serif text-2xl font-medium">Made to Order Perfection</h3>
+          <h3 className="font-serif text-2xl font-medium">
+            {language === 'fr' ? 'Une confection à la demande' : 'Made to Order Perfection'}
+          </h3>
           <p className="text-sm text-[#85808A] leading-relaxed">
-            We partner with Printful to produce each garment exclusively upon order confirmation. This print-on-demand model eliminates textile waste and overproduction while ensuring premium organic cotton quality and intricate embroidery.
+            {language === 'fr'
+              ? 'Nous collaborons avec Printful pour confectionner chaque pièce uniquement après validation de votre commande, évitant tout surplus textile tout en assurant une qualité irréprochable.'
+              : 'We partner with Printful to produce each garment exclusively upon order confirmation. This print-on-demand approach eliminates excess stock and textile waste while delivering durable, soft comfort.'}
           </p>
           <p className="text-sm text-[#85808A] leading-relaxed">
-            Whether you are lounging at home or strolling through the city in our signature bow hoodies, Pastel Dream brings your softest fashion fantasies to life.
+            {language === 'fr'
+              ? 'Expédié à travers le monde en USD, EUR, GBP et XOF, l’univers KILNIE accompagne chaque quotidien avec délicatesse.'
+              : 'Available internationally with USD, EUR, GBP, and XOF pricing, KILNIE brings soft pastel luxury straight to your wardrobe.'}
           </p>
         </div>
       </div>
@@ -34,46 +50,81 @@ export const AboutPage: React.FC = () => {
 };
 
 export const ContactPage: React.FC = () => {
-  const { showToast } = useStore();
+  const { showToast, language } = useStore();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [message, setMessage] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name || !email || !message) {
-      showToast('Please fill in all fields.', 'error');
+      showToast(language === 'fr' ? 'Veuillez remplir tous les champs.' : 'Please fill in all fields.', 'error');
       return;
     }
-    setSubmitted(true);
-    showToast('Your message has been sent successfully!', 'success');
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/contact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, message })
+      });
+      const data = await res.json();
+      setSubmitting(false);
+      if (!res.ok) {
+        showToast(data.error || 'Failed to send message.', 'error');
+        return;
+      }
+      setSubmitted(true);
+      setName('');
+      setEmail('');
+      setMessage('');
+      showToast(language === 'fr' ? 'Votre message a bien été envoyé !' : 'Your message has been sent successfully!', 'success');
+    } catch {
+      setSubmitting(false);
+      showToast('Unable to send message right now.', 'error');
+    }
   };
 
   return (
     <div className="max-w-3xl mx-auto px-4 py-16 space-y-8">
       <div className="text-center space-y-3">
-        <span className="text-xs uppercase tracking-[0.25em] text-[#85808A] font-medium">Get In Touch</span>
-        <h1 className="font-serif text-4xl font-normal">Contact Our Concierge</h1>
-        <p className="text-sm text-[#85808A]">We would love to assist you with sizing, orders, or styling questions.</p>
+        <span className="text-xs uppercase tracking-[0.25em] text-[#85808A] font-medium">
+          {language === 'fr' ? 'Nous Contacter' : 'Get In Touch'}
+        </span>
+        <h1 className="font-serif text-4xl font-normal">
+          {language === 'fr' ? 'Contacter notre Conciergerie' : 'Contact Our Concierge'}
+        </h1>
+        <p className="text-sm text-[#85808A]">
+          {language === 'fr'
+            ? 'Nous sommes à votre écoute pour toute question sur les tailles, commandes ou expéditions.'
+            : 'We would love to assist you with sizing, orders, or international shipping questions.'}
+        </p>
       </div>
 
       {submitted ? (
         <div className="bg-white p-12 rounded-3xl border border-[#F2C6D8]/40 text-center space-y-4 shadow-lg">
           <CheckCircle2 className="w-16 h-16 text-emerald-500 mx-auto" />
-          <h3 className="font-serif text-2xl">Message Received</h3>
-          <p className="text-sm text-[#85808A]">Thank you for reaching out. Our support concierge will reply within 24 hours.</p>
+          <h3 className="font-serif text-2xl">{language === 'fr' ? 'Message reçu' : 'Message Received'}</h3>
+          <p className="text-sm text-[#85808A]">
+            {language === 'fr'
+              ? 'Merci pour votre message. Notre équipe vous répondra sous 24 à 48h.'
+              : 'Thank you for reaching out. Our concierge team will respond within 24–48 hours.'}
+          </p>
           <button
             onClick={() => setSubmitted(false)}
             className="px-6 py-2.5 bg-[#34313A] text-white rounded-full text-xs font-medium"
           >
-            Send Another Message
+            {language === 'fr' ? 'Envoyer un autre message' : 'Send Another Message'}
           </button>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="bg-white p-8 sm:p-10 rounded-3xl border border-[#F2C6D8]/40 shadow-xl space-y-6">
           <div>
-            <label className="block text-xs font-semibold uppercase text-[#85808A] mb-1">Your Name</label>
+            <label className="block text-xs font-semibold uppercase text-[#85808A] mb-1">
+              {language === 'fr' ? 'Votre nom' : 'Your Name'}
+            </label>
             <input
               type="text"
               required
@@ -83,7 +134,7 @@ export const ContactPage: React.FC = () => {
             />
           </div>
           <div>
-            <label className="block text-xs font-semibold uppercase text-[#85808A] mb-1">Email Address</label>
+            <label className="block text-xs font-semibold uppercase text-[#85808A] mb-1">Email</label>
             <input
               type="email"
               required
@@ -104,9 +155,10 @@ export const ContactPage: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="w-full py-4 bg-[#F7DDE8] hover:bg-[#F2C6D8] text-[#34313A] font-semibold rounded-full shadow-md transition-colors flex items-center justify-center gap-2"
+            disabled={submitting}
+            className="w-full py-4 bg-[#F7DDE8] hover:bg-[#F2C6D8] text-[#34313A] font-semibold rounded-full shadow-md transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
           >
-            Send Message <Send className="w-4 h-4" />
+            {language === 'fr' ? 'Envoyer le message' : 'Send Message'} <Send className="w-4 h-4" />
           </button>
         </form>
       )}
@@ -115,76 +167,97 @@ export const ContactPage: React.FC = () => {
 };
 
 export const ShippingInfoPage: React.FC = () => {
+  const { language } = useStore();
   return (
     <div className="max-w-3xl mx-auto px-4 py-16 space-y-6">
-      <h1 className="font-serif text-3xl font-normal">Shipping Information</h1>
+      <h1 className="font-serif text-3xl font-normal">
+        {language === 'fr' ? 'Livraison & Retours' : 'Shipping & Returns'}
+      </h1>
       <p className="text-sm text-[#85808A] leading-relaxed">
-        Because every Pastel Dream item is custom printed on demand, fulfillment takes approximately 2–5 business days before dispatch.
+        {language === 'fr'
+          ? 'Chaque pièce KILNIE étant imprimée à la demande, la confection demande 2 à 5 jours ouvrés avant expédition via Printful.'
+          : 'Because every KILNIE piece is crafted on demand upon order verification, production takes 2–5 business days before dispatch via Printful.'}
       </p>
-      <h3 className="font-serif text-xl font-medium pt-4">Estimated Delivery Times</h3>
+      <h3 className="font-serif text-xl font-medium pt-4">
+        {language === 'fr' ? 'Délais de livraison estimés' : 'Estimated Delivery Times'}
+      </h3>
       <ul className="list-disc pl-5 text-sm text-[#85808A] space-y-2">
         <li><b>United States & Canada:</b> 3–6 business days</li>
         <li><b>European Union & UK:</b> 4–8 business days</li>
-        <li><b>International & Africa (XOF region):</b> 7–14 business days</li>
+        <li><b>International & West Africa (XOF):</b> 7–14 business days</li>
       </ul>
-      <p className="text-sm text-[#85808A] pt-4">Complimentary worldwide shipping is automatically applied on all orders exceeding $75.</p>
+      <h3 className="font-serif text-xl font-medium pt-4">
+        {language === 'fr' ? 'Politique de retour' : 'Returns & Exchanges'}
+      </h3>
+      <p className="text-sm text-[#85808A] leading-relaxed">
+        {language === 'fr'
+          ? 'En cas de défaut de fabrication ou d’erreur sur l’article reçu, nous prenons en charge le remplacement ou remboursement sous 30 jours.'
+          : 'If your garment arrives with a manufacturing defect or transit damage, we provide a replacement or refund within 30 days of delivery.'}
+      </p>
     </div>
   );
 };
 
-export const ReturnsPage: React.FC = () => {
-  return (
-    <div className="max-w-3xl mx-auto px-4 py-16 space-y-6">
-      <h1 className="font-serif text-3xl font-normal">Returns & Refunds</h1>
-      <p className="text-sm text-[#85808A] leading-relaxed">
-        We want you to adore your Pastel Dream pieces. If you receive an item with a manufacturing defect or incorrect size, we offer a hassle-free 30-day return and exchange policy.
-      </p>
-      <p className="text-sm text-[#85808A] leading-relaxed">
-        Because items are custom printed on demand, exchanges for sizing are handled on a case-by-case basis. Please contact our concierge team to initiate a return.
-      </p>
-    </div>
-  );
-};
+export const ReturnsPage: React.FC = () => <ShippingInfoPage />;
 
 export const FAQPage: React.FC = () => {
+  const { language } = useStore();
+  const items = language === 'fr'
+    ? [
+        { q: 'Les articles sont-ils fabriqués à la demande ?', a: 'Oui. Chaque commande est lancée en production après vérification du paiement pour éviter tout gaspillage.' },
+        { q: 'Quels moyens de paiement acceptez-vous ?', a: 'Les paiements sont traités de façon sécurisée via la passerelle SasPay dans votre devise (USD, EUR, GBP, XOF).' },
+        { q: 'Comment suivre ma commande ?', a: 'Utilisez la page Suivre ma commande avec votre numéro KILNIE et votre e-mail, ou consultez votre espace Mon Compte.' },
+      ]
+    : [
+        { q: 'Are your pieces made to order?', a: 'Yes! Each garment enters Printful production once your payment is verified, avoiding textile waste.' },
+        { q: 'Which payment methods and currencies are supported?', a: 'Checkout is powered by SasPay with live currency display in USD, EUR, GBP, and XOF.' },
+        { q: 'How do I track my order?', a: 'Visit Track My Order with your KILNIE order number and email address, or check your Order History inside My Account.' },
+      ];
+
   return (
     <div className="max-w-3xl mx-auto px-4 py-16 space-y-8">
-      <h1 className="font-serif text-3xl font-normal">Frequently Asked Questions</h1>
+      <h1 className="font-serif text-3xl font-normal">
+        {language === 'fr' ? 'Questions Fréquentes' : 'Frequently Asked Questions'}
+      </h1>
       <div className="space-y-6">
-        <div className="bg-white p-6 rounded-2xl border border-[#F2C6D8]/40 shadow-xs space-y-2">
-          <h3 className="font-serif text-lg font-medium">Are your products made to order?</h3>
-          <p className="text-xs text-[#85808A]">Yes! To maintain sustainable practices with zero waste, each garment is custom printed via Printful upon order confirmation.</p>
-        </div>
-        <div className="bg-white p-6 rounded-2xl border border-[#F2C6D8]/40 shadow-xs space-y-2">
-          <h3 className="font-serif text-lg font-medium">What payment methods do you accept?</h3>
-          <p className="text-xs text-[#85808A]">We accept secure global payments processed via SasPay and major international credit cards.</p>
-        </div>
-        <div className="bg-white p-6 rounded-2xl border border-[#F2C6D8]/40 shadow-xs space-y-2">
-          <h3 className="font-serif text-lg font-medium">How do I track my order?</h3>
-          <p className="text-xs text-[#85808A]">Once your order is fulfilled by Printful, you will receive an automatic email containing your real-time tracking number.</p>
-        </div>
+        {items.map((item, idx) => (
+          <div key={idx} className="bg-white p-6 rounded-2xl border border-[#F2C6D8]/40 shadow-xs space-y-2">
+            <h3 className="font-serif text-lg font-medium">{item.q}</h3>
+            <p className="text-xs text-[#85808A] leading-relaxed">{item.a}</p>
+          </div>
+        ))}
       </div>
     </div>
   );
 };
 
 export const PrivacyPage: React.FC = () => {
+  const { language } = useStore();
   return (
     <div className="max-w-3xl mx-auto px-4 py-16 space-y-6">
-      <h1 className="font-serif text-3xl font-normal">Privacy Policy</h1>
+      <h1 className="font-serif text-3xl font-normal">
+        {language === 'fr' ? 'Politique de Confidentialité' : 'Privacy Policy'}
+      </h1>
       <p className="text-sm text-[#85808A] leading-relaxed">
-        Your privacy is paramount. We safeguard your personal and shipping data with state-of-the-art encryption. We never sell your data to third parties.
+        {language === 'fr'
+          ? 'Vos données personnelles et adresses de livraison sont protégées par des politiques strictes de sécurité et de contrôle d’accès (RLS). Nous ne revendons jamais vos informations.'
+          : 'Your personal profile, email, and shipping details are protected using encryption and row-level database access controls. We never sell customer data to third parties.'}
       </p>
     </div>
   );
 };
 
 export const TermsPage: React.FC = () => {
+  const { language } = useStore();
   return (
     <div className="max-w-3xl mx-auto px-4 py-16 space-y-6">
-      <h1 className="font-serif text-3xl font-normal">Terms of Service</h1>
+      <h1 className="font-serif text-3xl font-normal">
+        {language === 'fr' ? 'Conditions Générales' : 'Terms & Conditions'}
+      </h1>
       <p className="text-sm text-[#85808A] leading-relaxed">
-        By accessing Pastel Dream, you agree to our terms of service regarding order processing, intellectual property, and international shipping conditions.
+        {language === 'fr'
+          ? 'En passant commande sur KILNIE, vous acceptez nos conditions de production à la demande, de tarification multi-devises et de livraison internationale.'
+          : 'By placing an order on KILNIE, you agree to our made-to-order fulfillment terms, currency conversion disclosures, and international shipping policies.'}
       </p>
     </div>
   );
