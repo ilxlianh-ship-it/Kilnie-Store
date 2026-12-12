@@ -429,7 +429,7 @@ export async function upsertSyncedProducts(syncedItems: SyncedProductInput[]): P
         colors,
         sizes,
         printfulProductId: item.printfulProductId,
-        isPublished: existing ? existing.isPublished : false,
+        isPublished: existing ? (existing.isPublished ?? true) : true,
         isBestSeller: existing ? existing.isBestSeller : false,
         isNewArrival: existing ? existing.isNewArrival : true,
         variants
@@ -459,6 +459,10 @@ export async function upsertSyncedProducts(syncedItems: SyncedProductInput[]): P
       await supabaseAdminClient
         .from('products')
         .update({
+          name: item.name,
+          category_name: item.category,
+          price: item.suggestedRetailPrice > 0 ? item.suggestedRetailPrice : (existingProd.price > 0 ? existingProd.price : 29.00),
+          is_published: true,
           updated_at: new Date().toISOString()
         })
         .eq('id', productId);
@@ -484,10 +488,10 @@ export async function upsertSyncedProducts(syncedItems: SyncedProductInput[]): P
           category_id: catRow?.id || null,
           category_name: item.category,
           collection_name: item.collection || 'Signature',
-          price: item.suggestedRetailPrice,
+          price: item.suggestedRetailPrice > 0 ? item.suggestedRetailPrice : 29.00,
           printful_product_id: item.printfulProductId,
           description: item.description,
-          is_published: false,
+          is_published: true,
           is_best_seller: false,
           is_new_arrival: true
         })
@@ -661,6 +665,18 @@ export async function updateAdminProductInDb(id: string, updates: Partial<Produc
   }
 
   return getProductByIdFromDb(id, true, false);
+}
+
+export async function deleteProductByPrintfulId(printfulProductId: number): Promise<void> {
+  if (supabaseAdminClient) {
+    await supabaseAdminClient.from('products').delete().eq('printful_product_id', printfulProductId);
+    return;
+  }
+  for (let i = memoryProducts.length - 1; i >= 0; i--) {
+    if (memoryProducts[i].printfulProductId === printfulProductId) {
+      memoryProducts.splice(i, 1);
+    }
+  }
 }
 
 function mapOrderRow(data: any): OrderRecord {

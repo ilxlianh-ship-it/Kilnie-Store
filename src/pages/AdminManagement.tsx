@@ -3,7 +3,7 @@ import { useStore } from '../context/StoreContext';
 import { Product, OrderRecord, StoreSettings, PaymentCapabilities } from '../types';
 import {
   Shield, RefreshCw, Check, AlertCircle, Edit2, X, Lock, LogOut,
-  Database, Package, Settings as SettingsIcon, Plus, Trash2, Mail, Users
+  Database, Package, Settings as SettingsIcon, Plus, Trash2, Mail, Users, Radio
 } from 'lucide-react';
 
 interface CustomerSummary {
@@ -21,13 +21,34 @@ interface CustomerSummary {
   totalSpentUSD: number;
 }
 
+interface PrintfulSyncLogEntry {
+  timestamp: string;
+  totalFound: number;
+  importedCount: number;
+  failedCount: number;
+  errors: string[];
+  status: 'idle' | 'success' | 'partial' | 'failed';
+}
+
 interface AdminStatus {
   printful: {
     apiKeyConfigured: boolean;
     connected: boolean;
     storeName?: string;
     storeId?: number | string;
+    configuredStoreId?: string;
+    storeIdMatches?: boolean;
+    availableStores?: { id: number | string; name: string }[];
+    hasSyncProductsPermission?: boolean;
+    syncProductsError?: string;
+    hasWebhooksPermission?: boolean;
+    webhooksError?: string;
+    webhookRegistered?: boolean;
+    webhookUrl?: string;
+    webhookEvents?: string[];
+    totalProductsCount?: number;
     error?: string;
+    lastSync?: PrintfulSyncLogEntry;
   };
   supabase: {
     configured: boolean;
@@ -60,6 +81,8 @@ export const AdminManagement: React.FC = () => {
   const [status, setStatus] = useState<AdminStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [registeringWebhook, setRegisteringWebhook] = useState(false);
+  const [showSyncErrors, setShowSyncErrors] = useState(false);
   const [checkingSasPay, setCheckingSasPay] = useState(false);
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -172,13 +195,35 @@ export const AdminManagement: React.FC = () => {
       })
       .then(data => {
         setSyncing(false);
-        showToast(data.message, 'success');
+        showToast(data.message, data.failedCount > 0 ? 'error' : 'success');
         loadDashboardData(adminToken);
       })
       .catch(err => {
         setSyncing(false);
         showToast(err.message || 'Printful sync error.', 'error');
       });
+  };
+
+  const handleRegisterWebhook = async () => {
+    if (!adminToken) return;
+    setRegisteringWebhook(true);
+    try {
+      const res = await fetch('/api/admin/printful/register-webhook', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      const data = await res.json();
+      setRegisteringWebhook(false);
+      if (!res.ok) {
+        showToast(data.error || 'Failed to register Printful webhook.', 'error');
+        return;
+      }
+      showToast(data.message || 'Printful webhook registered cleanly.', 'success');
+      loadDashboardData(adminToken);
+    } catch {
+      setRegisteringWebhook(false);
+      showToast('Network error registering Printful webhook.', 'error');
+    }
   };
 
   const handleSaveProduct = (prod: Product) => {
@@ -394,10 +439,18 @@ export const AdminManagement: React.FC = () => {
         <div className="bg-white p-8 rounded-3xl border border-[#F2C6D8]/40 shadow-sm space-y-4">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <span className="text-xs uppercase tracking-widest text-[#85808A] font-semibold">Printful API</span>
+              <span className="text-xs uppercase tracking-widest text-[#85808A] font-semibold">Printful API &amp; Sync</span>
               <h3 className="font-serif text-xl font-medium mt-1">
                 {status?.printful.connected ? (status.printful.storeName || 'Connected Store') : 'Printful Connection'}
               </h3>
+              {status?.printful.storeId && (
+                <p className="text-[11px] text-[#85808A] mt-0.5">
+                  Store ID: <span className="font-mono text-[#34313A]">{status.printful.storeId}</span>
+                  {status.printful.configuredStoreId && (
+                    <span> (Env: <span className="font-mono">{status.printful.configuredStoreId}</span>)</span>
+                  )}
+                </p>
+              )}
             </div>
             <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${
               status?.printful.connected
@@ -409,11 +462,100 @@ export const AdminManagement: React.FC = () => {
             </span>
           </div>
 
-          {status?.printful.error && (
-            <p className="text-xs text-rose-600 bg-rose-50 p-3 rounded-xl">{status.printful.error}</p>
+          {status?.printful.configuredStoreId && status.printful.storeIdMatches === false && (
+            <div className="text-xs text-amber-800 bg-amber-50 p-3 rounded-xl border border-amber-200">
+              Configured <code className="font-mono">PRINTFUL_STORE_ID</code> ({status.printful.configuredStoreId}) does not match your account stores
+              {status.printful.availableStores && status.printful.availableStores.length > 0 && (
+                <> ({status.printful.availableStores.map(s => `${s.name}: ${s.id}`).join(', ')})</>
+              )}.
+            </div>
           )}
 
-          <div className="flex justify-end pt-2">
+          {status?.printful.connected && (
+            <div className="grid grid-cols-2 gap-2 text-xs text-[#85808A] bg-[#FFFCF7] p-3.5 rounded-2xl border border-[#F2C6D8]/30">
+              <div>
+                <span className="block text-[10px] uppercase tracking-wider">sync_products Scope</span>
+                <b className={status.printful.hasSyncProductsPermission ? 'text-emerald-700' : 'text-rose-600'}>
+                  {status.printful.hasSyncProductsPermission ? 'Granted' : 'Missing'}
+                </b>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase tracking-wider">webhooks Scope</span>
+                <b className={status.printful.hasWebhooksPermission ? 'text-emerald-700' : 'text-rose-600'}>
+                  {status.printful.hasWebhooksPermission ? 'Granted' : 'Missing'}
+                </b>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase tracking-wider">Products in Printful</span>
+                <b className="text-[#34313A]">{status.printful.totalProductsCount ?? 0} found</b>
+              </div>
+              <div>
+                <span className="block text-[10px] uppercase tracking-wider">Imported in Store</span>
+                <b className="text-[#34313A]">
+                  {status.printful.lastSync && status.printful.lastSync.status !== 'idle'
+                    ? `${status.printful.lastSync.importedCount} ok / ${status.printful.lastSync.failedCount} failed`
+                    : `${products.length} in catalog`}
+                </b>
+              </div>
+              <div className="col-span-2 pt-1 border-t border-[#F2C6D8]/20 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <Radio className={`w-3.5 h-3.5 ${status.printful.webhookRegistered ? 'text-emerald-600' : 'text-amber-600'}`} />
+                  Webhook (<code className="font-mono text-[10px]">product_synced</code>):
+                  <b className={status.printful.webhookRegistered ? 'text-emerald-700' : 'text-amber-700'}>
+                    {status.printful.webhookRegistered ? 'Active' : 'Not Registered'}
+                  </b>
+                </span>
+                {status.printful.lastSync?.timestamp && (
+                  <span className="text-[10px] text-[#85808A]">
+                    Last sync: {new Date(status.printful.lastSync.timestamp).toLocaleString()}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {status?.printful.webhookUrl && (
+            <p className="text-[11px] text-[#85808A] truncate">
+              Webhook Endpoint: <span className="font-mono text-[#34313A]">{status.printful.webhookUrl}</span>
+            </p>
+          )}
+
+          {(status?.printful.error || status?.printful.webhooksError) && (
+            <p className="text-xs text-rose-600 bg-rose-50 p-3 rounded-xl">
+              {status.printful.error || status.printful.webhooksError}
+            </p>
+          )}
+
+          {status?.printful.lastSync && status.printful.lastSync.errors.length > 0 && (
+            <div className="bg-rose-50/70 rounded-xl p-3 text-xs text-rose-700 space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setShowSyncErrors(prev => !prev)}
+                className="font-semibold underline text-left"
+              >
+                {showSyncErrors ? 'Hide' : 'Show'} {status.printful.lastSync.errors.length} synchronization error(s)
+              </button>
+              {showSyncErrors && (
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                  {status.printful.lastSync.errors.map((errText, idx) => (
+                    <li key={idx}>{errText}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            {status?.printful.connected && !status.printful.webhookRegistered && (
+              <button
+                onClick={handleRegisterWebhook}
+                disabled={registeringWebhook}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#FFFCF7] border border-[#F2C6D8] hover:bg-[#F7DDE8]/40 text-[#34313A] rounded-full text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                <Radio className={`w-3.5 h-3.5 ${registeringWebhook ? 'animate-pulse' : ''}`} />
+                {registeringWebhook ? 'Registering Webhook...' : 'Register Webhook'}
+              </button>
+            )}
             <button
               onClick={handleSyncPrintful}
               disabled={syncing}

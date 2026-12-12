@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { motion } from 'motion/react';
 import { useStore } from '../context/StoreContext';
 import { Product } from '../types';
 import { BoutiqueImage } from '../components/BoutiqueImage';
+import { supabase, isClientSupabaseConfigured } from '../lib/supabase';
 import { SlidersHorizontal, Heart, Star, ArrowUpDown } from 'lucide-react';
 
 export const Shop: React.FC = () => {
@@ -39,7 +40,7 @@ export const Shop: React.FC = () => {
     else if (filter === 'new') setSortBy('newest');
   }, [currentRoute]);
 
-  useEffect(() => {
+  const fetchCategories = useCallback(() => {
     fetch('/api/categories')
       .then(res => res.json())
       .then(data => {
@@ -49,8 +50,14 @@ export const Shop: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    setLoading(true);
-    setErrorMsg('');
+    fetchCategories();
+  }, [fetchCategories]);
+
+  const fetchProducts = useCallback((silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setErrorMsg('');
+    }
     const queryParams = new URLSearchParams();
     if (selectedCategory && selectedCategory !== 'All') {
       queryParams.append('category', selectedCategory);
@@ -80,10 +87,54 @@ export const Shop: React.FC = () => {
       })
       .catch(err => {
         console.error(err);
-        setErrorMsg(err.message || 'Unable to load catalog');
-        setLoading(false);
+        if (!silent) {
+          setErrorMsg(err.message || 'Unable to load catalog');
+          setLoading(false);
+        }
       });
   }, [selectedCategory, selectedCollection, filterMode, sortBy, searchQuery]);
+
+  useEffect(() => {
+    fetchProducts(false);
+  }, [fetchProducts]);
+
+  // Live-refresh when Printful sync updates Supabase products or tab regains focus
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        fetchProducts(true);
+        fetchCategories();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchProducts(true);
+      }
+    }, 30000);
+
+    let channel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+    if (isClientSupabaseConfigured && supabase) {
+      channel = supabase
+        .channel('kilnie-shop-products-realtime')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => {
+          fetchProducts(true);
+          fetchCategories();
+        })
+        .subscribe();
+    }
+
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(intervalId);
+      if (channel && supabase) {
+        supabase.removeChannel(channel);
+      }
+    };
+  }, [fetchProducts, fetchCategories]);
 
   const allColors = useMemo(() => {
     const set = new Set<string>();

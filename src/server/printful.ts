@@ -40,14 +40,27 @@ export function isPrintfulConfigured(env?: PrintfulEnv): boolean {
   return Boolean(getPrintfulConfig(env).apiKey);
 }
 
-export async function testPrintfulConnection(env?: PrintfulEnv): Promise<{
+export interface PrintfulConnectionStatus {
   apiKeyConfigured: boolean;
   connected: boolean;
   storeName?: string;
   storeId?: number | string;
+  configuredStoreId?: string;
+  storeIdMatches?: boolean;
+  availableStores?: { id: number | string; name: string }[];
+  hasSyncProductsPermission?: boolean;
+  syncProductsError?: string;
+  hasWebhooksPermission?: boolean;
+  webhooksError?: string;
+  webhookRegistered?: boolean;
+  webhookUrl?: string;
+  webhookEvents?: string[];
+  totalProductsCount?: number;
   error?: string;
-}> {
-  const { apiKey } = getPrintfulConfig(env);
+}
+
+export async function testPrintfulConnection(env?: PrintfulEnv): Promise<PrintfulConnectionStatus> {
+  const { apiKey, storeId: configuredStoreId } = getPrintfulConfig(env);
   if (!apiKey) {
     return {
       apiKeyConfigured: false,
@@ -56,46 +69,165 @@ export async function testPrintfulConnection(env?: PrintfulEnv): Promise<{
     };
   }
 
+  let headers = buildPrintfulHeaders(env);
+  let resolvedStoreId: number | string | undefined;
+  let resolvedStoreName: string | undefined;
+  let availableStores: { id: number | string; name: string }[] = [];
+  let isConnected = false;
+  let generalError: string | undefined;
+
   try {
-    const res = await fetch('https://api.printful.com/store', {
-      headers: buildPrintfulHeaders(env)
-    });
-    const data = await res.json();
+    const res = await fetch('https://api.printful.com/store', { headers });
+    const data = await res.json().catch(() => ({}));
 
     if (res.ok && data?.result) {
-      return {
-        apiKeyConfigured: true,
-        connected: true,
-        storeName: data.result.name,
-        storeId: data.result.id
-      };
+      resolvedStoreName = data.result.name;
+      resolvedStoreId = data.result.id;
+      isConnected = true;
     }
 
-    const storesRes = await fetch('https://api.printful.com/stores', {
-      headers: buildPrintfulHeaders(env)
-    });
-    const storesData = await storesRes.json();
-    if (storesRes.ok && Array.isArray(storesData?.result) && storesData.result.length > 0) {
-      const firstStore = storesData.result[0];
-      return {
-        apiKeyConfigured: true,
-        connected: true,
-        storeName: firstStore.name,
-        storeId: firstStore.id
-      };
+    const storesRes = await fetch('https://api.printful.com/stores', { headers });
+    const storesData = await storesRes.json().catch(() => ({}));
+    if (storesRes.ok && Array.isArray(storesData?.result)) {
+      availableStores = storesData.result.map((s: any) => ({
+        id: s.id,
+        name: s.name
+      }));
+      if (!resolvedStoreId && availableStores.length > 0) {
+        resolvedStoreId = availableStores[0].id;
+        resolvedStoreName = availableStores[0].name;
+        isConnected = true;
+      }
     }
 
-    return {
-      apiKeyConfigured: true,
-      connected: false,
-      error: data?.error?.message || data?.result || `Printful API responded with status ${res.status}`
-    };
+    if (!isConnected) {
+      generalError = data?.error?.message || data?.result || `Printful API responded with status ${res.status}`;
+    }
   } catch (err: any) {
     return {
       apiKeyConfigured: true,
       connected: false,
       error: err.message || 'Unable to reach Printful API.'
     };
+  }
+
+  if (!isConnected) {
+    return {
+      apiKeyConfigured: true,
+      connected: false,
+      error: generalError || 'Failed to authenticate with Printful API.'
+    };
+  }
+
+  // Check store ID matching
+  let storeIdMatches = true;
+  if (configuredStoreId && availableStores.length > 0) {
+    storeIdMatches = availableStores.some(s => String(s.id) === String(configuredStoreId));
+  }
+
+  // Ensure headers has the store ID
+  if (resolvedStoreId && !configuredStoreId) {
+    headers = { ...headers, 'X-PF-Store-Id': String(resolvedStoreId) };
+  }
+
+  // Test sync_products permission & get product count
+  let hasSyncProductsPermission = false;
+  let syncProductsError: string | undefined;
+  let totalProductsCount = 0;
+
+  try {
+    const prodRes = await fetch('https://api.printful.com/store/products?limit=1', { headers });
+    const prodJson = await prodRes.json().catch(() => ({}));
+    if (prodRes.ok) {
+      hasSyncProductsPermission = true;
+      totalProductsCount = Number(prodJson.paging?.total || (Array.isArray(prodJson.result) ? prodJson.result.length : 0));
+    } else {
+      hasSyncProductsPermission = false;
+      syncProductsError = prodJson?.error?.message || `HTTP ${prodRes.status} on /store/products`;
+    }
+  } catch (pErr: any) {
+    hasSyncProductsPermission = false;
+    syncProductsError = pErr.message;
+  }
+
+  // Test webhooks permission & registration status
+  let hasWebhooksPermission = false;
+  let webhooksError: string | undefined;
+  let webhookRegistered = false;
+  let webhookUrl: string | undefined;
+  let webhookEvents: string[] = [];
+
+  try {
+    const whRes = await fetch('https://api.printful.com/webhooks', { headers });
+    const whJson = await whRes.json().catch(() => ({}));
+    if (whRes.ok) {
+      hasWebhooksPermission = true;
+      if (whJson?.result?.url) {
+        webhookUrl = whJson.result.url;
+        webhookEvents = Array.isArray(whJson.result.types) ? whJson.result.types : [];
+        webhookRegistered = Boolean(webhookUrl && webhookEvents.includes('product_synced'));
+      }
+    } else {
+      hasWebhooksPermission = false;
+      webhooksError = whJson?.error?.message || `HTTP ${whRes.status} on /webhooks`;
+    }
+  } catch (wErr: any) {
+    hasWebhooksPermission = false;
+    webhooksError = wErr.message;
+  }
+
+  return {
+    apiKeyConfigured: true,
+    connected: true,
+    storeName: resolvedStoreName,
+    storeId: resolvedStoreId,
+    configuredStoreId: configuredStoreId || undefined,
+    storeIdMatches,
+    availableStores,
+    hasSyncProductsPermission,
+    syncProductsError,
+    hasWebhooksPermission,
+    webhooksError,
+    webhookRegistered,
+    webhookUrl,
+    webhookEvents,
+    totalProductsCount,
+    error: (!hasSyncProductsPermission && syncProductsError) ? `sync_products permission: ${syncProductsError}` : undefined
+  };
+}
+
+export async function registerPrintfulWebhook(
+  webhookUrl: string,
+  env?: PrintfulEnv
+): Promise<{ ok: boolean; error?: string; result?: any }> {
+  const { apiKey } = getPrintfulConfig(env);
+  if (!apiKey) return { ok: false, error: 'PRINTFUL_API_KEY is not configured.' };
+
+  const headers = buildPrintfulHeaders(env);
+  try {
+    const res = await fetch('https://api.printful.com/webhooks', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        url: webhookUrl,
+        types: [
+          'product_synced',
+          'product_updated',
+          'product_deleted',
+          'package_shipped',
+          'order_created',
+          'order_canceled',
+          'order_failed'
+        ]
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.result) {
+      return { ok: true, result: data.result };
+    }
+    return { ok: false, error: data?.error?.message || `Printful webhook setup failed (${res.status})` };
+  } catch (err: any) {
+    return { ok: false, error: err.message || 'Unable to register webhook with Printful.' };
   }
 }
 
@@ -126,140 +258,243 @@ function parseColorAndSize(variantName: string, catalogVariant?: any): { color: 
   return { color: 'Default', size: 'One Size' };
 }
 
-export async function fetchPrintfulSyncProducts(env?: PrintfulEnv): Promise<SyncedProductInput[]> {
-  const { apiKey, storeId } = getPrintfulConfig(env);
-  if (!apiKey) {
-    throw new Error('PRINTFUL_API_KEY is not configured.');
+export interface PrintfulSyncResult {
+  totalFound: number;
+  importedCount: number;
+  failedCount: number;
+  errors: string[];
+  products: SyncedProductInput[];
+}
+
+async function fetchPrintfulWithRetry(url: string, init: RequestInit, retries = 3): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, init);
+    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+      const retryAfterHeader = res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset');
+      const retrySeconds = retryAfterHeader ? Number(retryAfterHeader) : 0;
+      const delayMs =
+        retrySeconds > 0 && retrySeconds <= 15
+          ? retrySeconds * 1000
+          : Math.min(4000, 600 * Math.pow(2, attempt));
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      attempt++;
+      continue;
+    }
+    return res;
   }
+}
 
+async function resolvePrintfulHeaders(env?: PrintfulEnv): Promise<Record<string, string>> {
+  const { storeId } = getPrintfulConfig(env);
   let headers = buildPrintfulHeaders(env);
-  let listRes = await fetch('https://api.printful.com/store/products?limit=100', { headers });
-  let listJson = await listRes.json().catch(() => ({}));
 
-  if (!listRes.ok && !storeId) {
-    const storesRes = await fetch('https://api.printful.com/stores', { headers });
+  if (!storeId) {
+    const storesRes = await fetchPrintfulWithRetry('https://api.printful.com/stores', { headers });
     const storesJson = await storesRes.json().catch(() => ({}));
     const firstStoreId = Array.isArray(storesJson?.result) && storesJson.result[0]?.id ? String(storesJson.result[0].id) : '';
     if (firstStoreId) {
       headers = { ...headers, 'X-PF-Store-Id': firstStoreId };
-      listRes = await fetch('https://api.printful.com/store/products?limit=100', { headers });
-      listJson = await listRes.json().catch(() => ({}));
     }
   }
+  return headers;
+}
 
-  if (!listRes.ok) {
-    throw new Error(listJson?.error?.message || listJson?.result || `Printful API error (${listRes.status})`);
+async function mapPrintfulDetailToSyncedProduct(
+  syncProductId: number | string,
+  headers: Record<string, string>,
+  catalogVariantCache: Map<number, any>,
+  summaryFallback?: any
+): Promise<SyncedProductInput | null> {
+  const detailRes = await fetchPrintfulWithRetry(`https://api.printful.com/store/products/${syncProductId}`, { headers });
+  const detailJson = await detailRes.json().catch(() => ({}));
+  if (!detailRes.ok || !detailJson?.result) {
+    throw new Error(detailJson?.error?.message || `Failed to fetch product details (${detailRes.status})`);
   }
 
-  const syncSummaries: any[] = Array.isArray(listJson.result) ? listJson.result : [];
-  const catalogVariantCache = new Map<number, any>();
-  const syncedProducts: SyncedProductInput[] = [];
+  const syncProduct = detailJson.result.sync_product || summaryFallback;
+  if (!syncProduct || syncProduct.is_ignored) return null;
 
-  for (const summary of syncSummaries) {
-    if (summary.is_ignored) continue;
+  const syncVariants: any[] = Array.isArray(detailJson.result.sync_variants)
+    ? detailJson.result.sync_variants
+    : [];
 
-    const detailRes = await fetch(`https://api.printful.com/store/products/${summary.id}`, { headers });
-    const detailJson = await detailRes.json().catch(() => ({}));
-    if (!detailRes.ok || !detailJson?.result) {
-      continue;
+  const imageSet = new Set<string>();
+  if (syncProduct.thumbnail_url) {
+    imageSet.add(syncProduct.thumbnail_url);
+  }
+
+  const mappedVariants: SyncedProductInput['variants'] = [];
+  let minRetailPrice: number | null = null;
+  let minCostPrice: number | null = null;
+
+  for (const sv of syncVariants) {
+    if (sv.is_ignored) continue;
+
+    const catalogVariantId = Number(sv.variant_id || sv.product?.variant_id || 0);
+    if (!catalogVariantId) continue;
+
+    let catalogVariant = catalogVariantCache.get(catalogVariantId);
+    if (!catalogVariant) {
+      try {
+        const catRes = await fetchPrintfulWithRetry(`https://api.printful.com/products/variant/${catalogVariantId}`, { headers });
+        const catJson = await catRes.json().catch(() => ({}));
+        if (catRes.ok && catJson?.result?.variant) {
+          catalogVariant = catJson.result.variant;
+          catalogVariantCache.set(catalogVariantId, catalogVariant);
+        }
+      } catch {
+        // Proceed with sync variant metadata if catalog lookup fails
+      }
     }
 
-    const syncProduct = detailJson.result.sync_product || summary;
-    const syncVariants: any[] = Array.isArray(detailJson.result.sync_variants)
-      ? detailJson.result.sync_variants
-      : [];
-
-    const imageSet = new Set<string>();
-    if (syncProduct.thumbnail_url) {
-      imageSet.add(syncProduct.thumbnail_url);
-    }
-
-    const mappedVariants: SyncedProductInput['variants'] = [];
-    let minRetailPrice: number | null = null;
-    let minCostPrice: number | null = null;
-
-    for (const sv of syncVariants) {
-      if (sv.is_ignored) continue;
-
-      const catalogVariantId = Number(sv.variant_id || sv.product?.variant_id || 0);
-      if (!catalogVariantId) continue;
-
-      let catalogVariant = catalogVariantCache.get(catalogVariantId);
-      if (!catalogVariant) {
-        try {
-          const catRes = await fetch(`https://api.printful.com/products/variant/${catalogVariantId}`, { headers });
-          const catJson = await catRes.json().catch(() => ({}));
-          if (catRes.ok && catJson?.result?.variant) {
-            catalogVariant = catJson.result.variant;
-            catalogVariantCache.set(catalogVariantId, catalogVariant);
-          }
-        } catch {
-          // Proceed with sync variant metadata if catalog lookup transiently fails
+    let previewImageUrl: string | null = null;
+    if (Array.isArray(sv.files)) {
+      for (const f of sv.files) {
+        if (f.type === 'preview' && f.preview_url) {
+          imageSet.add(f.preview_url);
+          if (!previewImageUrl) previewImageUrl = f.preview_url;
+        } else if (f.preview_url && !previewImageUrl) {
+          previewImageUrl = f.preview_url;
         }
       }
-
-      let previewImageUrl: string | null = null;
-      if (Array.isArray(sv.files)) {
-        for (const f of sv.files) {
-          if (f.type === 'preview' && f.preview_url) {
-            imageSet.add(f.preview_url);
-            if (!previewImageUrl) previewImageUrl = f.preview_url;
-          } else if (f.preview_url && !previewImageUrl) {
-            previewImageUrl = f.preview_url;
-          }
-        }
-      }
-      if (!previewImageUrl && sv.product?.image) {
-        previewImageUrl = sv.product.image;
-        imageSet.add(sv.product.image);
-      }
-
-      const retailPrice = sv.retail_price ? Number(sv.retail_price) : null;
-      if (retailPrice !== null && retailPrice > 0) {
-        minRetailPrice = minRetailPrice === null ? retailPrice : Math.min(minRetailPrice, retailPrice);
-      }
-
-      const costPrice = catalogVariant?.price ? Number(catalogVariant.price) : null;
-      if (costPrice !== null && costPrice >= 0) {
-        minCostPrice = minCostPrice === null ? costPrice : Math.min(minCostPrice, costPrice);
-      }
-
-      const availabilityStatus = sv.availability_status || catalogVariant?.availability_status || 'active';
-      const inStock = availabilityStatus !== 'discontinued' &&
-        availabilityStatus !== 'out_of_stock' &&
-        (catalogVariant?.in_stock !== false);
-
-      const { color, size } = parseColorAndSize(sv.name || '', catalogVariant);
-
-      mappedVariants.push({
-        printfulVariantId: catalogVariantId,
-        printfulSyncVariantId: Number(sv.id),
-        sku: sv.sku || null,
-        color,
-        size,
-        retailPrice,
-        costPrice,
-        inStock,
-        availabilityStatus,
-        previewImageUrl
-      });
+    }
+    if (!previewImageUrl && sv.product?.image) {
+      previewImageUrl = sv.product.image;
+      imageSet.add(sv.product.image);
     }
 
-    if (mappedVariants.length === 0) continue;
+    const retailPrice = sv.retail_price ? Number(sv.retail_price) : null;
+    if (retailPrice !== null && retailPrice > 0) {
+      minRetailPrice = minRetailPrice === null ? retailPrice : Math.min(minRetailPrice, retailPrice);
+    }
 
-    syncedProducts.push({
-      printfulProductId: Number(syncProduct.id),
-      name: syncProduct.name || 'Untitled KILNIE Piece',
-      category: inferCategory(syncProduct.name || ''),
-      description: `${syncProduct.name || 'Garment'} — Made to order by KILNIE and fulfilled with care via Printful.`,
-      images: Array.from(imageSet),
-      suggestedRetailPrice: minRetailPrice ?? 0,
-      costPrice: minCostPrice,
-      variants: mappedVariants
+    const costPrice = catalogVariant?.price ? Number(catalogVariant.price) : null;
+    if (costPrice !== null && costPrice >= 0) {
+      minCostPrice = minCostPrice === null ? costPrice : Math.min(minCostPrice, costPrice);
+    }
+
+    const availabilityStatus = sv.availability_status || catalogVariant?.availability_status || 'active';
+    const inStock = availabilityStatus !== 'discontinued' &&
+      availabilityStatus !== 'out_of_stock' &&
+      (catalogVariant?.in_stock !== false);
+
+    const { color, size } = parseColorAndSize(sv.name || '', catalogVariant);
+
+    mappedVariants.push({
+      printfulVariantId: catalogVariantId,
+      printfulSyncVariantId: Number(sv.id),
+      sku: sv.sku || null,
+      color,
+      size,
+      retailPrice,
+      costPrice,
+      inStock,
+      availabilityStatus,
+      previewImageUrl
     });
   }
 
-  return syncedProducts;
+  if (mappedVariants.length === 0) return null;
+
+  const finalRetailPrice = minRetailPrice && minRetailPrice > 0 ? minRetailPrice : 29.00;
+
+  return {
+    printfulProductId: Number(syncProduct.id),
+    name: syncProduct.name || 'Untitled KILNIE Piece',
+    category: inferCategory(syncProduct.name || ''),
+    description: `${syncProduct.name || 'Garment'} — Made to order by KILNIE and fulfilled with care via Printful.`,
+    images: Array.from(imageSet),
+    suggestedRetailPrice: finalRetailPrice,
+    costPrice: minCostPrice,
+    variants: mappedVariants
+  };
+}
+
+export async function fetchPrintfulSingleSyncProduct(
+  syncProductId: number | string,
+  env?: PrintfulEnv
+): Promise<PrintfulSyncResult> {
+  const { apiKey } = getPrintfulConfig(env);
+  if (!apiKey) {
+    throw new Error('PRINTFUL_API_KEY is not configured.');
+  }
+
+  const headers = await resolvePrintfulHeaders(env);
+  const catalogVariantCache = new Map<number, any>();
+  const product = await mapPrintfulDetailToSyncedProduct(syncProductId, headers, catalogVariantCache);
+
+  return {
+    totalFound: product ? 1 : 0,
+    importedCount: product ? 1 : 0,
+    failedCount: 0,
+    errors: [],
+    products: product ? [product] : []
+  };
+}
+
+export async function fetchPrintfulSyncProducts(env?: PrintfulEnv): Promise<PrintfulSyncResult> {
+  const { apiKey } = getPrintfulConfig(env);
+  if (!apiKey) {
+    throw new Error('PRINTFUL_API_KEY is not configured.');
+  }
+
+  const headers = await resolvePrintfulHeaders(env);
+
+  // 1. Paginated retrieval of ALL products from Printful
+  let offset = 0;
+  const limit = 100;
+  const allSummaries: any[] = [];
+  let totalFound = 0;
+  let hasMore = true;
+
+  while (hasMore) {
+    const listRes = await fetchPrintfulWithRetry(`https://api.printful.com/store/products?offset=${offset}&limit=${limit}&status=all`, { headers });
+    const listJson = await listRes.json().catch(() => ({}));
+
+    if (!listRes.ok) {
+      throw new Error(listJson?.error?.message || listJson?.result || `Printful API error (${listRes.status})`);
+    }
+
+    const pageItems = Array.isArray(listJson.result) ? listJson.result : [];
+    const total = Number(listJson.paging?.total || 0);
+    totalFound = total || (allSummaries.length + pageItems.length);
+    allSummaries.push(...pageItems);
+
+    offset += pageItems.length;
+    if (pageItems.length === 0 || offset >= total) {
+      hasMore = false;
+    }
+  }
+
+  const catalogVariantCache = new Map<number, any>();
+  const syncedProducts: SyncedProductInput[] = [];
+  const errors: string[] = [];
+  let importedCount = 0;
+  let failedCount = 0;
+
+  for (const summary of allSummaries) {
+    if (summary.is_ignored) continue;
+
+    try {
+      const mapped = await mapPrintfulDetailToSyncedProduct(summary.id, headers, catalogVariantCache, summary);
+      if (mapped) {
+        syncedProducts.push(mapped);
+        importedCount++;
+      }
+    } catch (pErr: any) {
+      failedCount++;
+      errors.push(`Product #${summary.id} ("${summary.name || 'Unknown'}"): ${pErr.message}`);
+    }
+  }
+
+  return {
+    totalFound,
+    importedCount,
+    failedCount,
+    errors,
+    products: syncedProducts
+  };
 }
 
 export async function calculatePrintfulShippingRates(

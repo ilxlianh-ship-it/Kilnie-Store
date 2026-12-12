@@ -366,7 +366,13 @@ export async function upsertServerlessSyncedProducts(
       productId = existingProd.id;
       await supabase
         .from('products')
-        .update({ updated_at: new Date().toISOString() })
+        .update({
+          name: item.name,
+          category_name: item.category,
+          price: item.suggestedRetailPrice > 0 ? item.suggestedRetailPrice : 29.00,
+          is_published: true,
+          updated_at: new Date().toISOString()
+        })
         .eq('id', productId);
     } else {
       await supabase
@@ -393,10 +399,10 @@ export async function upsertServerlessSyncedProducts(
           category_id: catRow?.id || null,
           category_name: item.category,
           collection_name: item.collection || 'Signature',
-          price: item.suggestedRetailPrice,
+          price: item.suggestedRetailPrice > 0 ? item.suggestedRetailPrice : 29.00,
           printful_product_id: item.printfulProductId,
           description: item.description,
-          is_published: false,
+          is_published: true,
           is_best_seller: false,
           is_new_arrival: true
         })

@@ -19,11 +19,22 @@ import {
   isPrintfulConfigured,
   testPrintfulConnection,
   fetchPrintfulSyncProducts,
+  fetchPrintfulSingleSyncProduct,
   calculatePrintfulShippingRates,
   createPrintfulOrder,
   fetchPrintfulOrderStatus,
-  verifyPrintfulWebhookSignature
+  verifyPrintfulWebhookSignature,
+  registerPrintfulWebhook
 } from './printful';
+
+let lastPrintfulSyncLog = {
+  timestamp: '',
+  totalFound: 0,
+  importedCount: 0,
+  failedCount: 0,
+  errors: [] as string[],
+  status: 'idle' as 'idle' | 'success' | 'partial' | 'failed'
+};
 import { EmailEnv, isEmailConfigured, sendTransactionalEmail } from './emails';
 import {
   ServerlessAuthEnv,
@@ -863,13 +874,12 @@ export async function handlePrintfulWebhookRequest(request: Request, env: Kilnie
   try {
     const rawBody = await request.text();
     const signature =
-      request.headers.get('x-pf-webhook-signature') || request.headers.get('x-printful-signature');
+      request.headers.get('x-pf-webhook-signature') ||
+      request.headers.get('x-printful-signature') ||
+      request.headers.get('x-pf-signature');
     if (!(await verifyPrintfulWebhookSignature(rawBody, signature, env))) {
       return jsonResponse({ error: 'Invalid Printful webhook signature.' }, 401);
     }
-
-    const { client: supabase } = getServerlessSupabaseClient(env);
-    if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
 
     let payload: any;
     try {
@@ -879,12 +889,44 @@ export async function handlePrintfulWebhookRequest(request: Request, env: Kilnie
     }
 
     const eventType = String(payload?.type || payload?.event || '').trim().toLowerCase();
+    const isTestPing =
+      !eventType ||
+      eventType === 'webhook.test' ||
+      eventType === 'ping' ||
+      eventType === 'test' ||
+      payload?.test === true ||
+      payload?.ping === true;
+
+    if (isTestPing) {
+      return jsonResponse({ received: true, test: true, ok: true });
+    }
+
+    const { client: supabase } = getServerlessSupabaseClient(env);
+    if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
 
     if (eventType === 'product_synced' || eventType === 'product_updated') {
       try {
-        const syncedInputs = await fetchPrintfulSyncProducts(env);
-        const { syncedCount } = await upsertServerlessSyncedProducts(supabase, syncedInputs);
-        return jsonResponse({ received: true, productSynced: true, syncedCount });
+        const syncProductId = payload?.data?.sync_product?.id || payload?.data?.id || payload?.sync_product_id;
+        const syncResult = syncProductId
+          ? await fetchPrintfulSingleSyncProduct(syncProductId, env)
+          : await fetchPrintfulSyncProducts(env);
+        const { syncedCount } = await upsertServerlessSyncedProducts(supabase, syncResult.products);
+        lastPrintfulSyncLog = {
+          timestamp: new Date().toISOString(),
+          totalFound: syncResult.totalFound,
+          importedCount: syncedCount,
+          failedCount: syncResult.failedCount,
+          errors: syncResult.errors,
+          status: syncResult.failedCount > 0 ? (syncedCount > 0 ? 'partial' : 'failed') : 'success'
+        };
+        return jsonResponse({
+          received: true,
+          productSynced: true,
+          syncProductId: syncProductId ? Number(syncProductId) : null,
+          totalFound: syncResult.totalFound,
+          syncedCount,
+          failedCount: syncResult.failedCount
+        });
       } catch (syncErr: any) {
         return jsonResponse({ error: redactSecretTokens(syncErr.message || 'Product sync failed') }, 500);
       }
@@ -1180,7 +1222,10 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       ]);
 
       return jsonResponse({
-        printful,
+        printful: {
+          ...printful,
+          lastSync: lastPrintfulSyncLog
+        },
         supabase: supaStatus,
         saspay: {
           ...getSasPayCapabilities(env),
@@ -1191,6 +1236,24 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
         fxSource: fxSnapshot.source,
         fxUpdatedAt: fxSnapshot.updatedAt
       });
+    }
+
+    if (pathname === '/api/admin/printful/register-webhook' && method === 'POST') {
+      const denied = await requireAdminAuth(request, env);
+      if (denied) return denied;
+      if (!isPrintfulConfigured(env)) {
+        return jsonResponse({ error: 'PRINTFUL_API_KEY environment variable is not configured.' }, 400);
+      }
+      const targetUrl = 'https://kilniestore.netlify.app/.netlify/functions/printful-webhook';
+      const reg = await registerPrintfulWebhook(targetUrl, env);
+      if (reg.ok) {
+        return jsonResponse({
+          success: true,
+          message: 'Printful webhook successfully registered for product_synced and order events.',
+          result: reg.result
+        });
+      }
+      return jsonResponse({ error: reg.error || 'Failed to register webhook with Printful.' }, 400);
     }
 
     if (pathname === '/api/admin/saspay/verify-connection' && method === 'POST') {
@@ -1269,8 +1332,12 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       if (!isPrintfulConfigured(env)) {
         return jsonResponse({ error: 'PRINTFUL_API_KEY is not configured.' }, 400);
       }
-      const products = await fetchPrintfulSyncProducts(env);
-      return jsonResponse({ count: products.length, products });
+      const syncResult = await fetchPrintfulSyncProducts(env);
+      return jsonResponse({
+        count: syncResult.products.length,
+        totalFound: syncResult.totalFound,
+        products: syncResult.products
+      });
     }
 
     if (pathname.startsWith('/api/admin/products/') && method === 'PUT') {
@@ -1361,16 +1428,28 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
         return jsonResponse({ error: 'Supabase must be configured to persist Printful catalog.' }, 503);
       }
 
-      const syncedInputs = await fetchPrintfulSyncProducts(env);
-      const { syncedCount, products } = await upsertServerlessSyncedProducts(supabase, syncedInputs);
+      const syncResult = await fetchPrintfulSyncProducts(env);
+      const { syncedCount, products } = await upsertServerlessSyncedProducts(supabase, syncResult.products);
+
+      lastPrintfulSyncLog = {
+        timestamp: new Date().toISOString(),
+        totalFound: syncResult.totalFound,
+        importedCount: syncedCount,
+        failedCount: syncResult.failedCount,
+        errors: syncResult.errors,
+        status: syncResult.failedCount > 0 ? (syncedCount > 0 ? 'partial' : 'failed') : 'success'
+      };
 
       return jsonResponse({
         success: true,
         message:
-          syncedCount > 0
-            ? `Synchronized ${syncedCount} product(s) from Printful.`
-            : 'Connected to Printful, but your store currently has 0 active sync products.',
+          syncResult.totalFound > 0
+            ? `Successfully found ${syncResult.totalFound} product(s) in Printful and imported ${syncedCount} into KILNIE storefront.`
+            : 'Connected to Printful, but 0 sync products were found in your store.',
+        totalFound: syncResult.totalFound,
         syncedCount,
+        failedCount: syncResult.failedCount,
+        errors: syncResult.errors,
         persistedToSupabase: true,
         productsCount: products.length
       });

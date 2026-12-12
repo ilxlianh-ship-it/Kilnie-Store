@@ -47,17 +47,29 @@ import {
   markCustomerDeletionRequested,
   resolveDiscountPercent,
   claimOrderForPrintful,
-  listCustomersForAdmin
+  listCustomersForAdmin,
+  deleteProductByPrintfulId
 } from './src/server/supabaseAdmin';
 import {
   isPrintfulConfigured,
   testPrintfulConnection,
   fetchPrintfulSyncProducts,
+  fetchPrintfulSingleSyncProduct,
   calculatePrintfulShippingRates,
   createPrintfulOrder,
   fetchPrintfulOrderStatus,
-  verifyPrintfulWebhookSignature
+  verifyPrintfulWebhookSignature,
+  registerPrintfulWebhook
 } from './src/server/printful';
+
+let serverLastPrintfulSyncLog = {
+  timestamp: '',
+  totalFound: 0,
+  importedCount: 0,
+  failedCount: 0,
+  errors: [] as string[],
+  status: 'idle' as 'idle' | 'success' | 'partial' | 'failed'
+};
 import { getExchangeRates, SupportedCurrency } from './src/server/fxRates';
 import {
   redactSecretTokens,
@@ -406,7 +418,10 @@ app.get('/api/admin/status', requireAdmin, async (_req, res) => {
     ]);
 
     res.json({
-      printful,
+      printful: {
+        ...printful,
+        lastSync: serverLastPrintfulSyncLog
+      },
       supabase,
       saspay: {
         ...getSasPayCapabilities(),
@@ -457,8 +472,12 @@ app.get('/api/admin/printful/products', requireAdmin, async (_req, res) => {
     return res.status(400).json({ error: 'PRINTFUL_API_KEY is not configured.' });
   }
   try {
-    const products = await fetchPrintfulSyncProducts();
-    res.json({ count: products.length, products });
+    const syncResult = await fetchPrintfulSyncProducts();
+    res.json({
+      count: syncResult.products.length,
+      totalFound: syncResult.totalFound,
+      products: syncResult.products
+    });
   } catch (err: any) {
     res.status(502).json({ error: redactSecretTokens(err.message || 'Failed to fetch Printful catalog') });
   }
@@ -509,6 +528,22 @@ app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
   }
 });
 
+app.post('/api/admin/printful/register-webhook', requireAdmin, async (_req, res) => {
+  if (!isPrintfulConfigured()) {
+    return res.status(400).json({ error: 'PRINTFUL_API_KEY environment variable is not configured.' });
+  }
+  const targetUrl = 'https://kilniestore.netlify.app/.netlify/functions/printful-webhook';
+  const reg = await registerPrintfulWebhook(targetUrl);
+  if (reg.ok) {
+    return res.json({
+      success: true,
+      message: 'Printful webhook successfully registered for product_synced and order events.',
+      result: reg.result
+    });
+  }
+  return res.status(400).json({ error: reg.error || 'Failed to register webhook with Printful.' });
+});
+
 app.post('/api/printful/sync', requireAdmin, async (_req, res) => {
   if (!isPrintfulConfigured()) {
     return res.status(400).json({
@@ -517,15 +552,27 @@ app.post('/api/printful/sync', requireAdmin, async (_req, res) => {
   }
 
   try {
-    const syncedInputs = await fetchPrintfulSyncProducts();
-    const { syncedCount, products } = await upsertSyncedProducts(syncedInputs);
+    const syncResult = await fetchPrintfulSyncProducts();
+    const { syncedCount, products } = await upsertSyncedProducts(syncResult.products);
+
+    serverLastPrintfulSyncLog = {
+      timestamp: new Date().toISOString(),
+      totalFound: syncResult.totalFound,
+      importedCount: syncedCount,
+      failedCount: syncResult.failedCount,
+      errors: syncResult.errors,
+      status: syncResult.failedCount > 0 ? (syncedCount > 0 ? 'partial' : 'failed') : 'success'
+    };
 
     res.json({
       success: true,
-      message: syncedCount > 0
-        ? `Synchronized ${syncedCount} product(s) from Printful.`
-        : 'Connected to Printful, but your store currently has 0 active sync products.',
+      message: syncResult.totalFound > 0
+        ? `Successfully found ${syncResult.totalFound} product(s) in Printful and imported ${syncedCount} into KILNIE storefront.`
+        : 'Connected to Printful, but 0 sync products were found in your store.',
+      totalFound: syncResult.totalFound,
       syncedCount,
+      failedCount: syncResult.failedCount,
+      errors: syncResult.errors,
       persistedToSupabase: isSupabaseConfigured(),
       productsCount: products.length
     });
@@ -1519,12 +1566,58 @@ app.head('/api/webhooks/printful', (_req, res) => {
 
 app.post('/api/webhooks/printful', async (req: any, res) => {
   try {
-    const signature = (req.headers['x-pf-webhook-signature'] || req.headers['x-printful-signature']) as string | undefined;
+    const signature = (req.headers['x-pf-webhook-signature'] ||
+      req.headers['x-printful-signature'] ||
+      req.headers['x-pf-signature']) as string | undefined;
     if (!(await verifyPrintfulWebhookSignature(req.rawBody || '', signature))) {
       return res.status(401).json({ error: 'Invalid Printful webhook signature.' });
     }
 
-    const eventType = String(req.body?.type || '');
+    const eventType = String(req.body?.type || req.body?.event || '').trim().toLowerCase();
+    const isTestPing =
+      !eventType ||
+      eventType === 'webhook.test' ||
+      eventType === 'ping' ||
+      eventType === 'test' ||
+      req.body?.test === true ||
+      req.body?.ping === true;
+
+    if (isTestPing) {
+      return res.status(200).json({ received: true, test: true, ok: true });
+    }
+
+    if (eventType === 'product_synced' || eventType === 'product_updated') {
+      const syncProductId = req.body?.data?.sync_product?.id || req.body?.data?.id || req.body?.sync_product_id;
+      const syncResult = syncProductId
+        ? await fetchPrintfulSingleSyncProduct(syncProductId)
+        : await fetchPrintfulSyncProducts();
+      const { syncedCount } = await upsertSyncedProducts(syncResult.products);
+      serverLastPrintfulSyncLog = {
+        timestamp: new Date().toISOString(),
+        totalFound: syncResult.totalFound,
+        importedCount: syncedCount,
+        failedCount: syncResult.failedCount,
+        errors: syncResult.errors,
+        status: syncResult.failedCount > 0 ? (syncedCount > 0 ? 'partial' : 'failed') : 'success'
+      };
+      return res.status(200).json({
+        received: true,
+        productSynced: true,
+        syncProductId: syncProductId ? Number(syncProductId) : null,
+        totalFound: syncResult.totalFound,
+        syncedCount,
+        failedCount: syncResult.failedCount
+      });
+    }
+
+    if (eventType === 'product_deleted') {
+      const syncProductId = req.body?.data?.sync_product?.id || req.body?.data?.id || req.body?.sync_product_id;
+      if (syncProductId) {
+        await deleteProductByPrintfulId(Number(syncProductId));
+      }
+      return res.status(200).json({ received: true, productDeleted: true });
+    }
+
     const pfOrder = req.body?.data?.order || {};
     const shipment = req.body?.data?.shipment || {};
 
