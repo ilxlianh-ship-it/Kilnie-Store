@@ -11,13 +11,30 @@ export function getEnvAdminPasscode(): string {
   return (process.env.ADMIN_PASSCODE || '').trim();
 }
 
+const PBKDF2_ITERATIONS = 100_000;
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = crypto.pbkdf2Sync(password, Buffer.from(salt, 'hex'), PBKDF2_ITERATIONS, 32, 'sha256').toString('hex');
+  return `pbkdf2_sha256:${PBKDF2_ITERATIONS}:${salt}:${derived}`;
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (storedHash.startsWith('pbkdf2_sha256:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 4) return false;
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const expectedHex = parts[3];
+    if (!Number.isInteger(iterations) || iterations < 10_000 || !/^[a-f0-9]+$/i.test(saltHex)) {
+      return false;
+    }
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    const derived = crypto.pbkdf2Sync(password, Buffer.from(saltHex, 'hex'), iterations, expectedBuf.length, 'sha256');
+    if (derived.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  }
+
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;

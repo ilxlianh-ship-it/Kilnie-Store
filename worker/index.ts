@@ -3,6 +3,7 @@ import type { Product, OrderRecord } from '../src/types';
 import { getExchangeRates, SupportedCurrency } from '../src/server/fxRates';
 import {
   SasPayEnv,
+  redactSecretTokens,
   isSasPayConfigured,
   getSasPayCapabilities,
   testSasPayConnection,
@@ -175,6 +176,25 @@ async function fulfillPaidOrderWithPrintful(
     return { triggered: false, error: 'PRINTFUL_API_KEY not configured' };
   }
 
+  // Atomic claim so concurrent webhook + return-URL verification calls never double-submit to Printful
+  const { data: claimed } = await supabase
+    .from('orders')
+    .update({ fulfillment_status: 'processing', updated_at: new Date().toISOString() })
+    .eq('order_id', orderId)
+    .eq('payment_status', 'paid')
+    .is('printful_order_id', null)
+    .in('fulfillment_status', ['unfulfilled', 'pending_config'])
+    .select('order_id')
+    .maybeSingle();
+
+  if (!claimed) {
+    const latest = await fetchOrderRecord(supabase, orderId);
+    return {
+      triggered: Boolean(latest?.printfulOrderId),
+      printfulOrderId: latest?.printfulOrderId || undefined
+    };
+  }
+
   const addr = (order.shippingAddress || {}) as any;
   const pfResult = await createPrintfulOrder(
     {
@@ -214,7 +234,7 @@ async function fulfillPaidOrderWithPrintful(
     .from('orders')
     .update({ fulfillment_status: 'pending_config', updated_at: new Date().toISOString() })
     .eq('order_id', orderId);
-  return { triggered: false, error: pfResult.error };
+  return { triggered: false, error: redactSecretTokens(pfResult.error || 'Printful order creation failed') };
 }
 
 async function recordPaymentAttemptWorker(
@@ -337,8 +357,9 @@ async function verifyAndFinalizeSasPayOrder(
     return { verified: true, status: 'paid', order, session };
   }
 
-  let resolvedPaymentId = (lookup.paymentId || session?.saspayPaymentId || '').trim() || null;
+  // Prefer stored or session-resolved SasPay payment ID over caller-supplied paymentId
   const saspaySessionId = (lookup.saspaySessionId || session?.saspaySessionId || '').trim() || null;
+  let resolvedPaymentId = (session?.saspayPaymentId || '').trim() || null;
 
   if (!resolvedPaymentId && saspaySessionId) {
     const st = await getSasPayCheckoutSessionStatus(saspaySessionId, env);
@@ -383,6 +404,10 @@ async function verifyAndFinalizeSasPayOrder(
     }
   }
 
+  if (!resolvedPaymentId && lookup.paymentId) {
+    resolvedPaymentId = lookup.paymentId.trim() || null;
+  }
+
   if (!resolvedPaymentId) {
     const fallbackStatus: 'cancelled' | 'failed' | 'pending' =
       session?.status === 'cancelled' || order?.paymentStatus === 'cancelled'
@@ -393,16 +418,63 @@ async function verifyAndFinalizeSasPayOrder(
     return { verified: false, status: fallbackStatus, order, session };
   }
 
+  // Block cross-order payment substitution before touching database state
+  const { data: conflictSess } = await supabase
+    .from('checkout_sessions')
+    .select('session_id')
+    .eq('saspay_payment_id', resolvedPaymentId)
+    .maybeSingle();
+  if (conflictSess && session && conflictSess.session_id !== session.sessionId) {
+    return {
+      verified: false,
+      status: 'failed',
+      order,
+      session,
+      error: 'Payment reference is already bound to another checkout session.'
+    };
+  }
+
   const verification = await verifySasPayPayment(resolvedPaymentId, env);
 
-  if (session) {
-    const { data: updatedSess } = await supabase
-      .from('checkout_sessions')
-      .update({ saspay_payment_id: verification.paymentId, updated_at: new Date().toISOString() })
-      .eq('session_id', session.sessionId)
-      .select('*')
+  // Verify SasPay payment metadata/reference matches this exact order/session when provided
+  const metaOrderId = verification.metadata?.order_id ? String(verification.metadata.order_id).trim() : null;
+  const metaSessionId = verification.metadata?.session_id ? String(verification.metadata.session_id).trim() : null;
+  const metaRef = verification.metadata?.payment_reference
+    ? String(verification.metadata.payment_reference).trim()
+    : null;
+  const extRef = verification.externalReference ? String(verification.externalReference).trim() : null;
+
+  const metadataMismatch =
+    (metaOrderId && order && metaOrderId !== order.orderId) ||
+    (metaSessionId && session && metaSessionId !== session.sessionId) ||
+    (metaRef && session && metaRef !== session.paymentReference) ||
+    (extRef && session && extRef !== session.paymentReference && (!order || extRef !== order.orderId));
+
+  if (metadataMismatch) {
+    return {
+      verified: false,
+      status: 'failed',
+      order,
+      session,
+      error: 'Verified SasPay payment metadata does not match this order.'
+    };
+  }
+
+  if (order) {
+    const { data: conflictPayment } = await supabase
+      .from('payments')
+      .select('order_id')
+      .eq('saspay_payment_id', verification.paymentId)
       .maybeSingle();
-    if (updatedSess) session = mapCheckoutSessionRow(updatedSess);
+    if (conflictPayment && conflictPayment.order_id !== order.id) {
+      return {
+        verified: false,
+        status: 'failed',
+        order,
+        session,
+        error: 'Payment transaction is already linked to another order.'
+      };
+    }
   }
 
   if (!verification.verified || verification.status !== 'paid') {
@@ -1103,9 +1175,37 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         return jsonResponse({ error: 'Missing required checkout information.' }, 400);
       }
 
+      if (
+        !shippingAddress.fullName ||
+        !shippingAddress.addressLine ||
+        !shippingAddress.city ||
+        !shippingAddress.postalCode ||
+        !shippingAddress.country
+      ) {
+        return jsonResponse({ error: 'Complete shipping address is required for checkout.' }, 400);
+      }
+
       const emailClean = String(customerEmail).trim().toLowerCase();
       if (!emailClean.includes('@')) {
         return jsonResponse({ error: 'A valid email address is required.' }, 400);
+      }
+
+      const rawIdempKey = (request.headers.get('x-idempotency-key') || '').trim();
+      if (rawIdempKey) {
+        const { data: existingOrder } = await supabase
+          .from('orders')
+          .select('order_id, payment_status')
+          .eq('idempotency_key', rawIdempKey)
+          .maybeSingle();
+        if (existingOrder) {
+          return jsonResponse(
+            {
+              error: `Checkout request already submitted (Order ${existingOrder.order_id}). Refresh or create a new session.`,
+              orderId: existingOrder.order_id
+            },
+            409
+          );
+        }
       }
 
       const capabilities = getSasPayCapabilities(env);
@@ -1144,7 +1244,11 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
           );
         }
 
-        const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+        const rawQty = Number(item.quantity);
+        if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 100) {
+          return jsonResponse({ error: 'Item quantity must be between 1 and 100.' }, 400);
+        }
+        const qty = Math.floor(rawQty);
         const unitPrice = variant.price && variant.price > 0 ? variant.price : prod.price;
         subtotalUSD += unitPrice * qty;
 
@@ -1205,7 +1309,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       const orderId = 'KIL-' + randomHexUpper(3);
       const sessionId = 'CHK-' + randomHexUpper(4);
       const paymentReference = 'SAS-' + randomHexUpper(6);
-      const idempotencyKey = request.headers.get('x-idempotency-key') || `ord_${Date.now()}_${paymentReference}`;
+      const idempotencyKey = rawIdempKey || `ord_${Date.now()}_${paymentReference}`;
       const origin = (env.APP_URL || url.origin).replace(/\/$/, '');
 
       const { data: profileRow } = await supabase
@@ -1423,7 +1527,24 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       return jsonResponse({
         verified: result.verified,
         status: result.status,
-        order: result.order || null,
+        order: result.order
+          ? {
+              orderId: result.order.orderId,
+              paymentStatus: result.order.paymentStatus,
+              fulfillmentStatus: result.order.fulfillmentStatus,
+              printfulOrderId: result.order.printfulOrderId || null,
+              trackingNumber: result.order.trackingNumber || null,
+              trackingUrl: result.order.trackingUrl || null,
+              shippingAddress: result.order.shippingAddress
+                ? {
+                    city: result.order.shippingAddress.city || '',
+                    country: result.order.shippingAddress.country || ''
+                  }
+                : undefined,
+              totalUSD: result.order.totalUSD,
+              currency: result.order.currency
+            }
+          : null,
         session: result.session
           ? {
               sessionId: result.session.sessionId,
@@ -1460,7 +1581,13 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         return jsonResponse({ error: sigCheck.reason || 'Invalid SasPay webhook signature.' }, 401);
       }
 
-      const payload: any = JSON.parse(rawBody);
+      let payload: any;
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        return jsonResponse({ error: 'Invalid webhook JSON payload.' }, 400);
+      }
+
       const eventType = String(request.headers.get('x-webhook-event') || payload?.event || '').trim();
       const data = payload?.data || {};
 
@@ -1476,26 +1603,26 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       const saspaySessionId = data?.checkout_session ? String(data.checkout_session).trim() : '';
       const metadata = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
 
-      if (paymentId && eventType) {
-        const dedupKey = `saspay:${eventType}:${paymentId}`;
-        const { error: dedupErr } = await supabase.from('processed_webhooks').insert({
-          event_key: dedupKey,
-          provider: 'saspay',
-          event_type: eventType,
-          payment_id: paymentId
-        });
-        if (dedupErr && dedupErr.code === '23505') {
+      const dedupKey = paymentId && eventType ? `saspay:${eventType}:${paymentId}` : '';
+      if (dedupKey) {
+        const { data: existingEvent } = await supabase
+          .from('processed_webhooks')
+          .select('event_key')
+          .eq('event_key', dedupKey)
+          .maybeSingle();
+        if (existingEvent) {
           return jsonResponse({ received: true, duplicate: true });
         }
       }
 
+      let finalizationResult: Awaited<ReturnType<typeof verifyAndFinalizeSasPayOrder>> | null = null;
       if (
         eventType === 'transaction.success' ||
         eventType === 'transaction.failed' ||
         eventType === 'transaction.cancelled' ||
         eventType === 'transaction.created'
       ) {
-        await verifyAndFinalizeSasPayOrder(supabase, env, {
+        finalizationResult = await verifyAndFinalizeSasPayOrder(supabase, env, {
           paymentId: paymentId || null,
           saspaySessionId:
             saspaySessionId || (metadata.saspay_session_id ? String(metadata.saspay_session_id) : null),
@@ -1507,6 +1634,24 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
           orderId: metadata.order_id ? String(metadata.order_id) : null,
           sessionId: metadata.session_id ? String(metadata.session_id) : null
         });
+      }
+
+      // Only record deduplication after non-transient verification outcome so transient network errors can retry
+      const isTransientPending =
+        finalizationResult &&
+        finalizationResult.status === 'pending' &&
+        Boolean(finalizationResult.error);
+
+      if (dedupKey && !isTransientPending) {
+        await supabase.from('processed_webhooks').upsert(
+          {
+            event_key: dedupKey,
+            provider: 'saspay',
+            event_type: eventType,
+            payment_id: paymentId
+          },
+          { onConflict: 'event_key' }
+        );
       }
 
       return jsonResponse({ received: true });
@@ -1522,7 +1667,13 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
       if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
 
-      const payload: any = JSON.parse(rawBody || '{}');
+      let payload: any;
+      try {
+        payload = JSON.parse(rawBody || '{}');
+      } catch {
+        return jsonResponse({ error: 'Invalid Printful webhook JSON payload.' }, 400);
+      }
+
       const eventType = String(payload?.type || '');
       const pfOrder = payload?.data?.order || {};
       const shipment = payload?.data?.shipment || {};
@@ -1552,6 +1703,17 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
           : eventType === 'order_canceled' || pfOrder?.status === 'canceled'
           ? 'cancelled'
           : 'processing';
+
+      const pfDedupKey = `printful:${eventType}:${pfOrderId || order.orderId}:${trackingNumber || nextFulfillment}`;
+      const { error: pfDedupErr } = await supabase.from('processed_webhooks').insert({
+        event_key: pfDedupKey,
+        provider: 'printful',
+        event_type: eventType,
+        payment_id: pfOrderId || order.orderId
+      });
+      if (pfDedupErr && pfDedupErr.code === '23505') {
+        return jsonResponse({ received: true, duplicate: true });
+      }
 
       await supabase
         .from('orders')
@@ -1698,7 +1860,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
     return jsonResponse({ error: 'API route not found' }, 404);
   } catch (err: any) {
-    return jsonResponse({ error: err?.message || 'Internal server error' }, 500);
+    return jsonResponse({ error: redactSecretTokens(err?.message || 'Internal server error') }, 500);
   }
 }
 

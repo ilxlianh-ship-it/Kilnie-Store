@@ -762,10 +762,10 @@ async function finalizeSasPayOrderPayment(params: {
         };
       }
 
-      let resolvedPaymentId = (params.paymentId || session?.saspayPaymentId || '').trim() || null;
       const saspaySessionId = (params.saspaySessionId || session?.saspaySessionId || '').trim() || null;
+      let resolvedPaymentId = (session?.saspayPaymentId || '').trim() || null;
 
-      // Resolve SasPay transaction/payment UUID from checkout session status if needed
+      // Resolve SasPay transaction/payment UUID from checkout session status first
       if (!resolvedPaymentId && saspaySessionId) {
         const sessionStatus = await getSasPayCheckoutSessionStatus(saspaySessionId);
         if (sessionStatus.transactionId) {
@@ -800,6 +800,10 @@ async function finalizeSasPayOrderPayment(params: {
         }
       }
 
+      if (!resolvedPaymentId && params.paymentId) {
+        resolvedPaymentId = params.paymentId.trim() || null;
+      }
+
       if (!resolvedPaymentId) {
         const fallbackStatus: 'cancelled' | 'failed' | 'pending' =
           session?.status === 'cancelled' || order?.paymentStatus === 'cancelled'
@@ -815,14 +819,40 @@ async function finalizeSasPayOrderPayment(params: {
         };
       }
 
+      const existingSessionWithPayment = await getCheckoutSessionBySasPayPaymentId(resolvedPaymentId);
+      if (existingSessionWithPayment && session && existingSessionWithPayment.sessionId !== session.sessionId) {
+        return {
+          verified: false,
+          status: 'failed',
+          order,
+          session,
+          error: 'Payment reference is already bound to another checkout session.'
+        };
+      }
+
       // Always verify payment status directly with GET /payments/{payment_id}/verify/
       const verification = await verifySasPayPayment(resolvedPaymentId);
 
-      if (session) {
-        session =
-          (await updateCheckoutSessionInDb(session.sessionId, {
-            saspayPaymentId: verification.paymentId
-          })) || session;
+      const metaOrderId = verification.metadata?.order_id ? String(verification.metadata.order_id).trim() : null;
+      const metaSessionId = verification.metadata?.session_id ? String(verification.metadata.session_id).trim() : null;
+      const metaRef = verification.metadata?.payment_reference
+        ? String(verification.metadata.payment_reference).trim()
+        : null;
+      const extRef = verification.externalReference ? String(verification.externalReference).trim() : null;
+
+      if (
+        (metaOrderId && order && metaOrderId !== order.orderId) ||
+        (metaSessionId && session && metaSessionId !== session.sessionId) ||
+        (metaRef && session && metaRef !== session.paymentReference) ||
+        (extRef && session && extRef !== session.paymentReference && (!order || extRef !== order.orderId))
+      ) {
+        return {
+          verified: false,
+          status: 'failed',
+          order,
+          session,
+          error: 'Verified SasPay payment metadata does not match this order.'
+        };
       }
 
       if (!verification.verified || verification.status !== 'paid') {
@@ -1254,7 +1284,24 @@ app.post('/api/payments/saspay/verify', async (req, res) => {
     res.json({
       verified: result.verified,
       status: result.status,
-      order: result.order || null,
+      order: result.order
+        ? {
+            orderId: result.order.orderId,
+            paymentStatus: result.order.paymentStatus,
+            fulfillmentStatus: result.order.fulfillmentStatus,
+            printfulOrderId: result.order.printfulOrderId || null,
+            trackingNumber: result.order.trackingNumber || null,
+            trackingUrl: result.order.trackingUrl || null,
+            shippingAddress: result.order.shippingAddress
+              ? {
+                  city: result.order.shippingAddress.city || '',
+                  country: result.order.shippingAddress.country || ''
+                }
+              : undefined,
+            totalUSD: result.order.totalUSD,
+            currency: result.order.currency
+          }
+        : null,
       session: result.session
         ? {
             sessionId: result.session.sessionId,

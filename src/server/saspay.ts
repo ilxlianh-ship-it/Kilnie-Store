@@ -21,14 +21,19 @@ function readEnv(key: keyof SasPayEnv, env?: SasPayEnv): string {
   return '';
 }
 
+export function redactSecretTokens(input: string): string {
+  return String(input || '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(sk_(?:test|live)_[A-Za-z0-9_-]+)\b/g, '[REDACTED_KEY]')
+    .replace(/\b(whsec_[A-Za-z0-9_-]+)\b/g, '[REDACTED_SECRET]');
+}
+
 function isAllowedSasPayApiBaseUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     return (
       parsed.protocol === 'https:' &&
-      (parsed.hostname === 'api.saspay.me' ||
-        parsed.hostname === 'sandbox-api.saspay.me' ||
-        parsed.hostname.endsWith('.saspay.me'))
+      (parsed.hostname === 'api.saspay.me' || parsed.hostname === 'sandbox-api.saspay.me')
     );
   } catch {
     return false;
@@ -130,18 +135,18 @@ function buildSasPayHeaders(apiKey: string): Record<string, string> {
 }
 
 function extractErrorMessage(json: any, fallback: string): string {
-  if (!json || typeof json !== 'object') return fallback;
-  if (typeof json.error?.message === 'string') return json.error.message;
-  if (typeof json.message === 'string') return json.message;
-  if (typeof json.detail === 'string') return json.detail;
+  if (!json || typeof json !== 'object') return redactSecretTokens(fallback);
+  if (typeof json.error?.message === 'string') return redactSecretTokens(json.error.message);
+  if (typeof json.message === 'string') return redactSecretTokens(json.message);
+  if (typeof json.detail === 'string') return redactSecretTokens(json.detail);
   if (json.error && typeof json.error === 'object') {
     const firstKey = Object.keys(json.error)[0];
     const firstVal = firstKey ? json.error[firstKey] : null;
     if (Array.isArray(firstVal) && firstVal[0]) {
-      return `${firstKey}: ${String(firstVal[0])}`;
+      return redactSecretTokens(`${firstKey}: ${String(firstVal[0])}`);
     }
   }
-  return fallback;
+  return redactSecretTokens(fallback);
 }
 
 export async function testSasPayConnection(env?: SasPayEnv): Promise<{

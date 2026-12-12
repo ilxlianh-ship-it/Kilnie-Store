@@ -290,6 +290,7 @@ CREATE INDEX IF NOT EXISTS idx_variants_printful_variant_id ON product_variants(
 CREATE INDEX IF NOT EXISTS idx_orders_profile_id ON orders(profile_id);
 CREATE INDEX IF NOT EXISTS idx_orders_order_id ON orders(order_id);
 CREATE INDEX IF NOT EXISTS idx_orders_customer_email ON orders(customer_email);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_saspay_payment_id_unique ON payments(saspay_payment_id) WHERE saspay_payment_id IS NOT NULL;
 
 -- Enable Row Level Security (RLS) on all tables
 ALTER TABLE admin_config ENABLE ROW LEVEL SECURITY;
@@ -317,8 +318,14 @@ ALTER TABLE discount_codes ENABLE ROW LEVEL SECURITY;
 
 -- RLS Policies
 CREATE POLICY "Users can view own profile" ON profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY "Users can insert own profile" ON profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY "Users can update own profile" ON profiles FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can insert own profile" ON profiles FOR INSERT WITH CHECK (
+    auth.uid() = user_id AND
+    (NULLIF(auth.jwt() ->> 'email', '') IS NULL OR lower(email) = lower(auth.jwt() ->> 'email'))
+);
+CREATE POLICY "Users can update own profile" ON profiles FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (
+    auth.uid() = user_id AND
+    (NULLIF(auth.jwt() ->> 'email', '') IS NULL OR lower(email) = lower(auth.jwt() ->> 'email'))
+);
 
 CREATE POLICY "Users can manage own shipping addresses" ON shipping_addresses FOR ALL USING (
     profile_id IN (SELECT id FROM profiles WHERE user_id = auth.uid())
