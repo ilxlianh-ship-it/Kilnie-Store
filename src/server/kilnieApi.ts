@@ -1092,6 +1092,12 @@ export async function handlePrintfulWebhookRequest(request: Request, env: Kilnie
 
 export async function handleApiRequest(request: Request, env: KilnieEnv): Promise<Response> {
   const url = new URL(request.url);
+  const rewrittenPath = url.searchParams.get('__kilnie_path');
+  if (rewrittenPath) {
+    url.searchParams.delete('__kilnie_path');
+    url.pathname = rewrittenPath.startsWith('/') ? rewrittenPath : `/${rewrittenPath}`;
+  }
+
   const pathname = normalizeApiPathname(url.pathname);
   const method = request.method.toUpperCase();
 
@@ -1107,7 +1113,10 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
 
   try {
     // --- Health & Public Store Configuration ---
-    if ((pathname === '/api/health' || pathname === '/api') && (method === 'GET' || method === 'HEAD')) {
+    if (
+      (pathname === '/api/health' || pathname === '/api' || pathname === '/api/index') &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
       const caps = getSasPayCapabilities(env);
       const payload = {
         ok: true,

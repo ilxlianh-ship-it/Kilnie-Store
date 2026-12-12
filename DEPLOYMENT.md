@@ -10,13 +10,14 @@
 
 ## 2. Vercel Deployment Architecture
 KILNIE is configured in `vercel.json` as a Vite frontend + Vercel Serverless Functions application:
-- **Build Command:** `npm run build:vercel` (`vite build`)
+- **Build Command:** `npm run build:vercel` (`vite build && npm run build:vercel-api`)
 - **Output Directory:** `dist`
 - **Framework Preset:** `Vite`
-- **Serverless Functions:** `api/`
-  - `api/webhooks/printful.ts` -> `/api/webhooks/printful` (`GET`, `HEAD`, `OPTIONS`, and signature-verified `POST` handling `product_synced`, `product_updated`, `product_deleted`, and order fulfillment events)
-  - `api/webhooks/saspay.ts` -> `/api/webhooks/saspay` (`GET`, `HEAD`, `OPTIONS`, and HMAC-verified `POST`)
-  - `api/index.ts` -> all `/api/*` storefront, catalog, cart, checkout, payment verification, customer, and `/admin` management endpoints
+- **Serverless Functions:** `api/` (Node 20 ESM Web Standard `fetch` handlers)
+  - `api/webhooks/printful.mjs` -> `/api/webhooks/printful` (`GET`, `HEAD`, `OPTIONS`, and signature-verified `POST` handling `product_synced`, `product_updated`, `product_deleted`, and order fulfillment events)
+  - `api/webhooks/saspay.mjs` -> `/api/webhooks/saspay` (`GET`, `HEAD`, `OPTIONS`, and HMAC-verified `POST`)
+  - `api/index.mjs` -> all `/api/*` storefront, catalog, cart, checkout, payment verification, customer, and `/admin` management endpoints
+  - `api/_kilnieApi.mjs` -> bundled shared server core (`esbuild` output from `src/server/kilnieApi.ts`)
 
 ## 3. Vercel Environment Variables
 Add all variables below in **Vercel -> Project Settings -> Environment Variables** (Production & Preview):

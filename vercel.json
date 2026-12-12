@@ -4,7 +4,13 @@
   "outputDirectory": "dist",
   "framework": "vite",
   "functions": {
-    "api/**/*.ts": {
+    "api/index.mjs": {
+      "maxDuration": 60
+    },
+    "api/webhooks/printful.mjs": {
+      "maxDuration": 60
+    },
+    "api/webhooks/saspay.mjs": {
       "maxDuration": 60
     }
   },
