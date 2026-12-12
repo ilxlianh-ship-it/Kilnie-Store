@@ -6,6 +6,7 @@
       "name": "react-example",
       "dependencies": {
         "@google/genai": "^2.4.0",
+        "@netlify/functions": "^7.0.0",
         "@supabase/supabase-js": "^2.120.0",
         "@tailwindcss/vite": "^4.3.3",
         "@vitejs/plugin-react": "^6.1.1",
@@ -96,6 +97,14 @@
     "@jridgewell/sourcemap-codec": ["@jridgewell/sourcemap-codec@1.6.0", "", {}, "sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw=="],
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
+
+    "@netlify/cache": ["@netlify/cache@4.2.3", "", { "dependencies": { "@netlify/runtime-utils": "3.1.0" } }, "sha512-Eq7bvmzKSziajdxx5p33PgV/Kcj5ggSjagWthttjMBd/Uyn5exCuR6ZNhuRy9yG09rv3fo29K5O9DNQS9Vs/2A=="],
+
+    "@netlify/functions": ["@netlify/functions@7.0.0", "", { "dependencies": { "@netlify/cache": "4.2.3", "@netlify/types": "4.0.0" } }, "sha512-TcpE0urAcxrIhsgjav6nU/VN6cxrYDoCB/Etwi5HL9UDIQ3NTiaSRdsavxJn/N/CY+/dmqpPKQhFtTxB0S2y2g=="],
+
+    "@netlify/runtime-utils": ["@netlify/runtime-utils@3.1.0", "", {}, "sha512-mzlRsXQCo9a9Y4W/jiKvPrDOgmoVu+QIsQ2Lehi7hFJD7KlvEsCucJ2i1DOgN3LpYVbo8gyrxmGZFT2Jlf6SHA=="],
+
+    "@netlify/types": ["@netlify/types@4.0.0", "", {}, "sha512-3bGJwWDkGCoPCO1n2o6cwVc9v6YDBXF+2u3VFyWjuWz3oayheeLvWCWjHcq+pURm3QoXwyv7crYO6veRbCPdQw=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.161.0", "", {}, "sha512-9vJdwWhmlmA/bqykS4fdREI7aDvCjoYucXAB8ARsIZWFLx/1NeNXhTPgQab6ZuDp99exJXBlY1mY/oJf7rXYqg=="],
 

@@ -1,8 +1,8 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../src/types';
-import type { SyncedProductInput } from '../src/server/supabaseAdmin';
+import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../types';
+import type { SyncedProductInput } from './supabaseAdmin';
 
-export interface WorkerSupabaseEnv {
+export interface ServerlessSupabaseEnv {
   SUPABASE_URL?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
 }
@@ -15,6 +15,16 @@ const DEFAULT_STORE_SETTINGS: StoreSettings = {
   freeShippingThresholdUSD: 75,
   supportEmail: ''
 };
+
+function readSupabaseEnv(key: keyof ServerlessSupabaseEnv, env?: ServerlessSupabaseEnv): string {
+  if (env && typeof env[key] === 'string') {
+    return String(env[key]).trim();
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+    return String(process.env[key]).trim();
+  }
+  return '';
+}
 
 export function sanitizeSupabaseUrl(raw: string): { url: string | null; error?: string } {
   const cleaned = raw.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
@@ -39,13 +49,13 @@ export function sanitizeSupabaseUrl(raw: string): { url: string | null; error?: 
   }
 }
 
-export function getWorkerSupabaseClient(env: WorkerSupabaseEnv): {
+export function getServerlessSupabaseClient(env?: ServerlessSupabaseEnv): {
   client: SupabaseClient | null;
   configured: boolean;
   error?: string;
 } {
-  const rawUrl = (env.SUPABASE_URL || '').trim();
-  const serviceKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim().replace(/^["']|["']$/g, '');
+  const rawUrl = readSupabaseEnv('SUPABASE_URL', env);
+  const serviceKey = readSupabaseEnv('SUPABASE_SERVICE_ROLE_KEY', env).replace(/^["']|["']$/g, '');
   const { url, error } = sanitizeSupabaseUrl(rawUrl);
 
   if (!url || !serviceKey) {
@@ -119,7 +129,8 @@ export function mapRowToProduct(row: any, includeCosts: boolean): Product {
     category: row.category_name || 'Apparel',
     collection: row.collection_name || 'Signature',
     price: Number(row.price || 0),
-    compareAtPrice: row.compare_at_price !== null && row.compare_at_price !== undefined ? Number(row.compare_at_price) : null,
+    compareAtPrice:
+      row.compare_at_price !== null && row.compare_at_price !== undefined ? Number(row.compare_at_price) : null,
     description: row.description || '',
     materialInfo: row.material_info || '',
     careInstructions: row.care_instructions || '',
@@ -191,12 +202,12 @@ export function mapCheckoutSessionRow(row: any): CheckoutSessionRecord {
   };
 }
 
-export async function testWorkerSupabaseConnection(env: WorkerSupabaseEnv): Promise<{
+export async function testServerlessSupabaseConnection(env?: ServerlessSupabaseEnv): Promise<{
   configured: boolean;
   connected: boolean;
   error?: string;
 }> {
-  const { client, configured, error } = getWorkerSupabaseClient(env);
+  const { client, configured, error } = getServerlessSupabaseClient(env);
   if (!client) {
     return { configured, connected: false, error };
   }
@@ -211,7 +222,7 @@ export async function testWorkerSupabaseConnection(env: WorkerSupabaseEnv): Prom
   }
 }
 
-export async function getWorkerStoreSettings(supabase: SupabaseClient | null): Promise<StoreSettings> {
+export async function getServerlessStoreSettings(supabase: SupabaseClient | null): Promise<StoreSettings> {
   if (!supabase) return { ...DEFAULT_STORE_SETTINGS };
   try {
     const { data, error } = await supabase
@@ -233,7 +244,39 @@ export async function getWorkerStoreSettings(supabase: SupabaseClient | null): P
   }
 }
 
-export async function getAllWorkerProducts(
+export async function resolveServerlessDiscountPercent(
+  supabase: SupabaseClient | null,
+  rawCode?: string | null
+): Promise<number> {
+  const cleanCode = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
+  if (!cleanCode) return 0;
+
+  if (supabase) {
+    try {
+      const { data } = await supabase
+        .from('discount_codes')
+        .select('discount_percent, active, expires_at')
+        .eq('code', cleanCode)
+        .maybeSingle();
+      if (data && data.active) {
+        if (!data.expires_at || new Date(data.expires_at).getTime() > Date.now()) {
+          const pct = Number(data.discount_percent);
+          if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+            return pct / 100;
+          }
+        }
+      }
+    } catch {
+      // Fallback to built-in promotional codes if table is absent
+    }
+  }
+
+  if (cleanCode === 'KILNIE10') return 0.1;
+  if (cleanCode === 'WELCOME20') return 0.2;
+  return 0;
+}
+
+export async function getAllServerlessProducts(
   supabase: SupabaseClient | null,
   includeCosts: boolean,
   publishedOnly: boolean
@@ -261,7 +304,7 @@ export async function getAllWorkerProducts(
   return (data || []).map((row: any) => mapRowToProduct(row, includeCosts));
 }
 
-export async function getWorkerProductById(
+export async function getServerlessProductById(
   supabase: SupabaseClient | null,
   id: string,
   includeCosts: boolean,
@@ -306,7 +349,7 @@ export async function getWorkerProductById(
   return mapped;
 }
 
-export async function upsertWorkerSyncedProducts(
+export async function upsertServerlessSyncedProducts(
   supabase: SupabaseClient,
   syncedItems: SyncedProductInput[]
 ): Promise<{ syncedCount: number; products: Product[] }> {
@@ -407,6 +450,7 @@ export async function upsertWorkerSyncedProducts(
             sku: v.sku,
             color: v.color,
             size: v.size,
+            price: existingVar.price ?? v.retailPrice,
             in_stock: v.inStock,
             availability_status: v.availabilityStatus,
             preview_image_url: v.previewImageUrl,
@@ -452,6 +496,6 @@ export async function upsertWorkerSyncedProducts(
     }
   }
 
-  const products = await getAllWorkerProducts(supabase, true, false);
+  const products = await getAllServerlessProducts(supabase, true, false);
   return { syncedCount: syncedItems.length, products };
 }

@@ -3,8 +3,23 @@ import { useStore } from '../context/StoreContext';
 import { Product, OrderRecord, StoreSettings, PaymentCapabilities } from '../types';
 import {
   Shield, RefreshCw, Check, AlertCircle, Edit2, X, Lock, LogOut,
-  Database, Package, Settings as SettingsIcon, Plus, Trash2, Mail
+  Database, Package, Settings as SettingsIcon, Plus, Trash2, Mail, Users
 } from 'lucide-react';
+
+interface CustomerSummary {
+  id: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+  country: string;
+  currency: string;
+  language: string;
+  newsletterSubscribed: boolean;
+  deletionRequestedAt: string | null;
+  createdAt: string;
+  orderCount: number;
+  totalSpentUSD: number;
+}
 
 interface AdminStatus {
   printful: {
@@ -38,9 +53,10 @@ export const AdminManagement: React.FC = () => {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
 
-  const [activeTab, setActiveTab] = useState<'products' | 'orders' | 'settings'>('products');
+  const [activeTab, setActiveTab] = useState<'products' | 'orders' | 'customers' | 'settings'>('products');
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [customers, setCustomers] = useState<CustomerSummary[]>([]);
   const [status, setStatus] = useState<AdminStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -81,12 +97,17 @@ export const AdminManagement: React.FC = () => {
       fetch('/api/admin/orders', { headers: { Authorization: `Bearer ${token}` } }).then(async r => {
         if (r.status === 401) throw new Error('Session expired');
         return r.json();
+      }),
+      fetch('/api/admin/customers', { headers: { Authorization: `Bearer ${token}` } }).then(async r => {
+        if (r.status === 401) throw new Error('Session expired');
+        return r.json();
       })
     ])
-      .then(([prodData, statusData, ordersData]) => {
+      .then(([prodData, statusData, ordersData, customersData]) => {
         setProducts(Array.isArray(prodData) ? prodData : []);
         setStatus(statusData);
         setOrders(Array.isArray(ordersData) ? ordersData : []);
+        setCustomers(Array.isArray(customersData) ? customersData : []);
         setLoading(false);
       })
       .catch(err => {
@@ -468,6 +489,7 @@ export const AdminManagement: React.FC = () => {
         {[
           { id: 'products', label: `Products (${products.length})`, icon: Shield },
           { id: 'orders', label: `Orders (${orders.length})`, icon: Package },
+          { id: 'customers', label: `Customers (${customers.length})`, icon: Users },
           { id: 'settings', label: 'Store Settings', icon: SettingsIcon },
         ].map(tab => {
           const Icon = tab.icon;
@@ -604,7 +626,12 @@ export const AdminManagement: React.FC = () => {
                           {ord.paymentStatus}
                         </span>
                       </td>
-                      <td className="px-4 py-4">{ord.fulfillmentStatus}</td>
+                      <td className="px-4 py-4">
+                        <span>{ord.fulfillmentStatus}</span>
+                        {ord.printfulOrderId && (
+                          <span className="block text-[10px] font-mono text-[#85808A]">PF #{ord.printfulOrderId}</span>
+                        )}
+                      </td>
                       <td className="px-4 py-4 font-mono">{ord.trackingNumber || '—'}</td>
                       <td className="px-4 py-4 text-right">
                         <button
@@ -615,6 +642,53 @@ export const AdminManagement: React.FC = () => {
                           <RefreshCw className={`w-3 h-3 ${syncingOrderId === ord.orderId ? 'animate-spin' : ''}`} />
                           Refresh
                         </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 3: Customers */}
+      {activeTab === 'customers' && (
+        <div className="bg-white p-8 rounded-3xl border border-[#F2C6D8]/40 shadow-sm space-y-6">
+          <h3 className="font-serif text-xl font-medium">Registered Customers ({customers.length})</h3>
+          {customers.length === 0 ? (
+            <p className="text-sm text-[#85808A] py-10 text-center">No customer profiles registered yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-[#FFFCF7] uppercase font-semibold text-[#85808A] border-b border-stone-200">
+                  <tr>
+                    <th className="px-4 py-3">Customer</th>
+                    <th className="px-4 py-3">Email</th>
+                    <th className="px-4 py-3">Region / Prefs</th>
+                    <th className="px-4 py-3">Orders</th>
+                    <th className="px-4 py-3">Paid Spend</th>
+                    <th className="px-4 py-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100">
+                  {customers.map(c => (
+                    <tr key={c.id}>
+                      <td className="px-4 py-4 font-medium">{c.firstName} {c.lastName}</td>
+                      <td className="px-4 py-4 text-[#85808A]">{c.email}</td>
+                      <td className="px-4 py-4 text-[#85808A]">{c.country} · {c.currency} · {c.language.toUpperCase()}</td>
+                      <td className="px-4 py-4 font-semibold">{c.orderCount}</td>
+                      <td className="px-4 py-4 font-semibold">${c.totalSpentUSD.toFixed(2)}</td>
+                      <td className="px-4 py-4">
+                        {c.deletionRequestedAt ? (
+                          <span className="px-2.5 py-1 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700">
+                            Deletion Requested
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-1 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700">
+                            Active
+                          </span>
+                        )}
                       </td>
                     </tr>
                   ))}

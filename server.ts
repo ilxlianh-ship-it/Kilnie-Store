@@ -44,7 +44,10 @@ import {
   claimWebhookEventOnce,
   addNewsletterSubscriber,
   saveContactMessage,
-  markCustomerDeletionRequested
+  markCustomerDeletionRequested,
+  resolveDiscountPercent,
+  claimOrderForPrintful,
+  listCustomersForAdmin
 } from './src/server/supabaseAdmin';
 import {
   isPrintfulConfigured,
@@ -57,13 +60,16 @@ import {
 } from './src/server/printful';
 import { getExchangeRates, SupportedCurrency } from './src/server/fxRates';
 import {
+  redactSecretTokens,
+  getSasPayConfig,
   isSasPayConfigured,
   getSasPayCapabilities,
   testSasPayConnection,
   createSasPayCheckoutSession,
   getSasPayCheckoutSessionStatus,
   verifySasPayPayment,
-  verifySasPayWebhookSignature
+  verifySasPayWebhookSignature,
+  formatSasPayAmount
 } from './src/server/saspay';
 import { isEmailConfigured, sendTransactionalEmail } from './src/server/emails';
 
@@ -132,6 +138,15 @@ async function fulfillPaidOrderWithPrintful(orderId: string): Promise<{
     return { triggered: false, error: 'PRINTFUL_API_KEY not configured' };
   }
 
+  const claimed = await claimOrderForPrintful(orderId);
+  if (!claimed) {
+    const latest = await getOrderByOrderId(orderId);
+    return {
+      triggered: Boolean(latest?.printfulOrderId),
+      printfulOrderId: latest?.printfulOrderId || undefined
+    };
+  }
+
   const addr = order.shippingAddress || ({} as any);
   const pfResult = await createPrintfulOrder({
     externalId: order.orderId,
@@ -164,14 +179,40 @@ async function fulfillPaidOrderWithPrintful(orderId: string): Promise<{
   return { triggered: false, error: pfResult.error };
 }
 
+function isAllowedProductImageUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/src/assets/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 // --- Public Store Configuration & FX Rates ---
+
+app.get('/api/health', (_req, res) => {
+  const caps = getSasPayCapabilities();
+  res.json({
+    ok: true,
+    runtime: 'express',
+    service: 'kilnie-api',
+    supabaseConfigured: isSupabaseConfigured(),
+    printfulConfigured: isPrintfulConfigured(),
+    saspayConfigured: caps.configured,
+    saspayWebhookConfigured: caps.webhookConfigured,
+    emailConfigured: isEmailConfigured()
+  });
+});
 
 app.get('/api/exchange-rates', async (_req, res) => {
   try {
     const snapshot = await getExchangeRates();
     res.json(snapshot);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to load exchange rates' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to load exchange rates') });
   }
 });
 
@@ -180,7 +221,7 @@ app.get('/api/settings', async (_req, res) => {
     const settings = await getStoreSettingsFromDb();
     res.json(settings);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to load store settings' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to load store settings') });
   }
 });
 
@@ -398,7 +439,16 @@ app.get('/api/admin/products', requireAdmin, async (_req, res) => {
     const all = await getAllProductsFromDb(true, false);
     res.json(all);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to load admin catalog' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to load admin catalog') });
+  }
+});
+
+app.get('/api/admin/customers', requireAdmin, async (_req, res) => {
+  try {
+    const customers = await listCustomersForAdmin();
+    res.json(customers);
+  } catch (err: any) {
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to load customers') });
   }
 });
 
@@ -410,7 +460,7 @@ app.get('/api/admin/printful/products', requireAdmin, async (_req, res) => {
     const products = await fetchPrintfulSyncProducts();
     res.json({ count: products.length, products });
   } catch (err: any) {
-    res.status(502).json({ error: err.message || 'Failed to fetch Printful catalog' });
+    res.status(502).json({ error: redactSecretTokens(err.message || 'Failed to fetch Printful catalog') });
   }
 });
 
@@ -425,6 +475,13 @@ app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
     if (body.isPublished === true && typeof body.price === 'number' && body.price <= 0) {
       return res.status(400).json({ error: 'Set a retail price greater than $0.00 before publishing.' });
     }
+    if (Array.isArray(body.images)) {
+      for (const rawUrl of body.images) {
+        if (!isAllowedProductImageUrl(String(rawUrl))) {
+          return res.status(400).json({ error: 'Product image URLs must use https://, http://, or /src/assets/ paths.' });
+        }
+      }
+    }
 
     const updated = await updateAdminProductInDb(id, {
       name: typeof body.name === 'string' ? body.name.trim() : undefined,
@@ -435,7 +492,7 @@ app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
       description: typeof body.description === 'string' ? body.description.trim() : undefined,
       materialInfo: typeof body.materialInfo === 'string' ? body.materialInfo.trim() : undefined,
       careInstructions: typeof body.careInstructions === 'string' ? body.careInstructions.trim() : undefined,
-      images: Array.isArray(body.images) ? body.images : undefined,
+      images: Array.isArray(body.images) ? body.images.map((u: unknown) => String(u).trim()).filter(isAllowedProductImageUrl) : undefined,
       isPublished: typeof body.isPublished === 'boolean' ? body.isPublished : undefined,
       isBestSeller: typeof body.isBestSeller === 'boolean' ? body.isBestSeller : undefined,
       isNewArrival: typeof body.isNewArrival === 'boolean' ? body.isNewArrival : undefined,
@@ -605,10 +662,11 @@ app.post('/api/shipping/rates', async (req, res) => {
 app.post('/api/cart/calculate', async (req, res) => {
   try {
     const { items, currency = 'USD', discountCode, shippingRecipient } = req.body || {};
-    const [published, fxSnapshot, settings] = await Promise.all([
+    const [published, fxSnapshot, settings, discountRatio] = await Promise.all([
       getAllProductsFromDb(false, true),
       getExchangeRates(),
-      getStoreSettingsFromDb()
+      getStoreSettingsFromDb(),
+      resolveDiscountPercent(discountCode)
     ]);
 
     let subtotalUSD = 0;
@@ -630,13 +688,7 @@ app.post('/api/cart/calculate', async (req, res) => {
       }
     }
 
-    let discountUSD = 0;
-    const cleanCode = typeof discountCode === 'string' ? discountCode.trim().toUpperCase() : '';
-    if (cleanCode === 'KILNIE10') {
-      discountUSD = subtotalUSD * 0.10;
-    } else if (cleanCode === 'WELCOME20') {
-      discountUSD = subtotalUSD * 0.20;
-    }
+    const discountUSD = subtotalUSD * discountRatio;
 
     let shippingUSD = 0;
     let shippingEstimated = false;
@@ -1016,6 +1068,17 @@ app.post('/api/checkout/initiate', async (req, res) => {
       return res.status(400).json({ error: 'A valid email address is required.' });
     }
 
+    const rawIdempKey = String(req.headers['x-idempotency-key'] || '').trim();
+    if (rawIdempKey) {
+      const existingOrder = await getOrderByIdempotencyKey(rawIdempKey);
+      if (existingOrder) {
+        return res.status(409).json({
+          error: `Checkout request already submitted (Order ${existingOrder.orderId}). Refresh or create a new session.`,
+          orderId: existingOrder.orderId
+        });
+      }
+    }
+
     const capabilities = getSasPayCapabilities();
     if (!isSasPayConfigured()) {
       return res.status(503).json({
@@ -1026,10 +1089,11 @@ app.post('/api/checkout/initiate', async (req, res) => {
       });
     }
 
-    const [published, fxSnapshot, settings] = await Promise.all([
+    const [published, fxSnapshot, settings, discountRatio] = await Promise.all([
       getAllProductsFromDb(false, true),
       getExchangeRates(),
-      getStoreSettingsFromDb()
+      getStoreSettingsFromDb(),
+      resolveDiscountPercent(discountCode)
     ]);
 
     let subtotalUSD = 0;
@@ -1065,10 +1129,7 @@ app.post('/api/checkout/initiate', async (req, res) => {
       shippingItems.push({ variant_id: variant.printfulVariantId, quantity: qty });
     }
 
-    const cleanCode = typeof discountCode === 'string' ? discountCode.trim().toUpperCase() : '';
-    let discountUSD = 0;
-    if (cleanCode === 'KILNIE10') discountUSD = subtotalUSD * 0.10;
-    else if (cleanCode === 'WELCOME20') discountUSD = subtotalUSD * 0.20;
+    const discountUSD = subtotalUSD * discountRatio;
 
     let shippingUSD = 0;
     const threshold = settings.freeShippingThresholdUSD ?? 75;
@@ -1157,7 +1218,7 @@ app.post('/api/checkout/initiate', async (req, res) => {
     const returnUrl = `${origin}/checkout/success?orderId=${encodeURIComponent(createdOrder.orderId)}&sessionId=${encodeURIComponent(sessionId)}&reference=${encodeURIComponent(paymentReference)}`;
 
     const saspayRes = await createSasPayCheckoutSession({
-      amount: chargeAmount.toFixed(2),
+      amount: formatSasPayAmount(chargeAmount, chargeCurrency),
       currency: chargeCurrency,
       description: `KILNIE Order ${createdOrder.orderId} (${paymentReference})`,
       country: resolveCountryCode(shippingAddress.country),
@@ -1191,7 +1252,7 @@ app.post('/api/checkout/initiate', async (req, res) => {
       });
       return res.status(502).json({
         success: false,
-        error: saspayRes.error || 'Failed to initialize SasPay hosted checkout.'
+        error: redactSecretTokens(saspayRes.error || 'Failed to initialize SasPay hosted checkout.')
       });
     }
 
@@ -1211,6 +1272,14 @@ app.post('/api/checkout/initiate', async (req, res) => {
       rawPayload: saspayRes.raw
     });
 
+    await sendTransactionalEmail({
+      to: emailClean,
+      type: 'order_confirmation',
+      language: language === 'fr' ? 'fr' : 'en',
+      firstName: String(shippingAddress.fullName || '').split(' ')[0] || undefined,
+      order: createdOrder
+    }).catch(() => {});
+
     res.json({
       success: true,
       environment: capabilities.environment,
@@ -1225,7 +1294,7 @@ app.post('/api/checkout/initiate', async (req, res) => {
       displayAmount: payableDisplayAmount
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Checkout initiation failed' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Checkout initiation failed') });
   }
 });
 
@@ -1321,10 +1390,34 @@ app.post('/api/payments/saspay/verify', async (req, res) => {
   }
 });
 
-// Secure SasPay Webhook (HMAC-SHA256 on `${timestamp}.${rawBody}`, 5-min timestamp replay guard, + GET /payments/{id}/verify/)
+// Secure SasPay Webhook (GET/HEAD/OPTIONS probes + HMAC-SHA256 POST verification)
+app.options('/api/webhooks/saspay', (_req, res) => {
+  res.set({
+    Allow: 'GET, HEAD, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Webhook-Signature, X-Webhook-Timestamp, X-Webhook-Event'
+  });
+  res.status(200).end();
+});
+
+app.get('/api/webhooks/saspay', (_req, res) => {
+  const cfg = getSasPayConfig();
+  res.status(200).json({
+    ok: true,
+    service: 'kilnie-saspay-webhook',
+    status: 'ready',
+    environment: cfg.environment,
+    webhookConfigured: Boolean(cfg.webhookSecret)
+  });
+});
+
+app.head('/api/webhooks/saspay', (_req, res) => {
+  res.status(200).end();
+});
+
 app.post('/api/webhooks/saspay', async (req: any, res) => {
   try {
-    if (typeof req.rawBody !== 'string') {
+    if (typeof req.rawBody !== 'string' || !req.rawBody) {
       return res.status(400).json({ error: 'Raw request body required for signature verification.' });
     }
 
@@ -1354,7 +1447,7 @@ app.post('/api/webhooks/saspay', async (req: any, res) => {
     // Deduplicate terminal webhook events to block replay & duplicate order processing
     if (paymentId && eventType) {
       const dedupKey = `saspay:${eventType}:${paymentId}`;
-      const isNew = await claimWebhookEventOnce(dedupKey, eventType, paymentId);
+      const isNew = await claimWebhookEventOnce(dedupKey, eventType, paymentId, 'saspay');
       if (!isNew) {
         return res.status(200).json({ received: true, duplicate: true });
       }
@@ -1381,11 +1474,33 @@ app.post('/api/webhooks/saspay', async (req: any, res) => {
 
     res.status(200).json({ received: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'SasPay webhook processing error' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'SasPay webhook processing error') });
   }
 });
 
 // Printful Fulfillment & Tracking Webhook
+app.options('/api/webhooks/printful', (_req, res) => {
+  res.set({
+    Allow: 'GET, HEAD, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-PF-Webhook-Signature, X-Printful-Signature'
+  });
+  res.status(200).end();
+});
+
+app.get('/api/webhooks/printful', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    service: 'kilnie-printful-webhook',
+    status: 'ready',
+    webhookConfigured: Boolean(process.env.PRINTFUL_WEBHOOK_SECRET)
+  });
+});
+
+app.head('/api/webhooks/printful', (_req, res) => {
+  res.status(200).end();
+});
+
 app.post('/api/webhooks/printful', async (req: any, res) => {
   try {
     const signature = (req.headers['x-pf-webhook-signature'] || req.headers['x-printful-signature']) as string | undefined;
@@ -1418,6 +1533,12 @@ app.post('/api/webhooks/printful', async (req: any, res) => {
         ? 'cancelled'
         : 'processing';
 
+    const pfDedupKey = `printful:${eventType}:${pfOrderId || order.orderId}:${trackingNumber || nextFulfillment}`;
+    const isNew = await claimWebhookEventOnce(pfDedupKey, eventType, pfOrderId || order.orderId, 'printful');
+    if (!isNew) {
+      return res.status(200).json({ received: true, duplicate: true });
+    }
+
     const updated = await updateOrderStatusInDb(order.orderId, {
       fulfillmentStatus: nextFulfillment,
       printfulOrderId: pfOrderId || order.printfulOrderId,
@@ -1436,7 +1557,7 @@ app.post('/api/webhooks/printful', async (req: any, res) => {
 
     res.json({ received: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Printful webhook error' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Printful webhook error') });
   }
 });
 
@@ -1506,6 +1627,27 @@ app.get('/api/customer/orders', async (req, res) => {
   }
 });
 
+app.post('/api/customer/welcome-email', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const user = await verifySupabaseCustomerToken(token);
+    if (!user) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const { firstName, language } = req.body || {};
+    const emailRes = await sendTransactionalEmail({
+      to: user.email,
+      type: 'registration',
+      language: language === 'fr' ? 'fr' : 'en',
+      firstName: typeof firstName === 'string' ? firstName.trim() : undefined
+    });
+    res.json({ sent: emailRes.sent, reason: emailRes.reason });
+  } catch (err: any) {
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to send welcome email') });
+  }
+});
+
 app.post('/api/customer/delete-request', async (req, res) => {
   try {
     const authHeader = req.headers.authorization || '';
@@ -1517,13 +1659,13 @@ app.post('/api/customer/delete-request', async (req, res) => {
     await markCustomerDeletionRequested(user.userId);
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to record deletion request' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to record deletion request') });
   }
 });
 
 // --- Newsletter & Contact Forms ---
 
-app.post('/api/newsletter/subscribe', async (req, res) => {
+const handleNewsletterSubscribe = async (req: express.Request, res: express.Response) => {
   try {
     const { email } = req.body || {};
     if (!email || typeof email !== 'string' || !email.includes('@')) {
@@ -1532,9 +1674,12 @@ app.post('/api/newsletter/subscribe', async (req, res) => {
     await addNewsletterSubscriber(email.trim().toLowerCase());
     res.json({ success: true, message: 'Successfully subscribed to the KILNIE newsletter.' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to subscribe' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to subscribe') });
   }
-});
+};
+
+app.post('/api/newsletter/subscribe', handleNewsletterSubscribe);
+app.post('/api/newsletter', handleNewsletterSubscribe);
 
 app.post('/api/contact', async (req, res) => {
   try {
@@ -1554,7 +1699,7 @@ app.post('/api/contact', async (req, res) => {
     });
     res.json({ success: true, message: 'Your inquiry has been saved.' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to save inquiry' });
+    res.status(500).json({ error: redactSecretTokens(err.message || 'Failed to save inquiry') });
   }
 });
 
@@ -1566,7 +1711,7 @@ if (!isProduction) {
   });
   app.use(vite.middlewares);
 } else {
-  const distPath = path.resolve(__dirname, 'dist');
+  const distPath = path.resolve(process.cwd(), 'dist');
   app.use(express.static(distPath));
   app.get('*', (_req, res) => {
     res.sendFile(path.resolve(distPath, 'index.html'));

@@ -62,6 +62,19 @@ function wrapLayout(title: string, bodyHtml: string, lang: Language): string {
   `;
 }
 
+function sanitizeSafeHttpUrl(raw?: string | null): string {
+  if (!raw) return '';
+  try {
+    const parsed = new URL(String(raw).trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 export function buildTransactionalEmail(
   type: EmailEventType,
   lang: Language,
@@ -74,7 +87,9 @@ export function buildTransactionalEmail(
   const name = escapeHtml(data.firstName || (lang === 'fr' ? 'Chère cliente' : 'Dear guest'));
   const orderId = escapeHtml(data.order?.orderId || 'ORD-SAMPLE');
   const tracking = escapeHtml(data.order?.trackingNumber || '');
-  const trackingUrl = escapeHtml(data.order?.trackingUrl || '');
+  const safeTrackingUrl = sanitizeSafeHttpUrl(data.order?.trackingUrl);
+  const trackingUrl = escapeHtml(safeTrackingUrl);
+  const safeResetUrl = sanitizeSafeHttpUrl(data.resetUrl);
 
   if (type === 'registration') {
     const subject = lang === 'fr' ? 'Bienvenue chez KILNIE — Votre compte est prêt' : 'Welcome to KILNIE — Your Account Is Ready';
@@ -127,8 +142,8 @@ export function buildTransactionalEmail(
     const html = wrapLayout(
       subject,
       lang === 'fr'
-        ? `<p>Bonne nouvelle ! Votre commande <strong>${orderId}</strong> vient d'être expédiée.</p>${tracking ? `<p>Numéro de suivi : <strong>${tracking}</strong></p>` : ''}`
-        : `<p>Wonderful news! Your order <strong>${orderId}</strong> is on its way to you.</p>${tracking ? `<p>Tracking number: <strong>${tracking}</strong></p>` : ''}`,
+        ? `<p>Bonne nouvelle ! Votre commande <strong>${orderId}</strong> vient d'être expédiée.</p>${tracking ? `<p>Numéro de suivi : <strong>${tracking}</strong></p>` : ''}${trackingUrl ? `<p><a href="${trackingUrl}" style="color:#34313A;">Suivre mon colis</a></p>` : ''}`
+        : `<p>Wonderful news! Your order <strong>${orderId}</strong> is on its way to you.</p>${tracking ? `<p>Tracking number: <strong>${tracking}</strong></p>` : ''}${trackingUrl ? `<p><a href="${trackingUrl}" style="color:#34313A;">Track your shipment</a></p>` : ''}`,
       lang
     );
     const text = lang === 'fr'
@@ -156,8 +171,8 @@ export function buildTransactionalEmail(
   const html = wrapLayout(
     subject,
     lang === 'fr'
-      ? `<p>Vous avez demandé à réinitialiser votre mot de passe KILNIE.</p>${data.resetUrl ? `<p><a href="${escapeHtml(data.resetUrl)}" style="color:#34313A;">Choisir un nouveau mot de passe</a></p>` : ''}`
-      : `<p>You requested a password reset for your KILNIE account.</p>${data.resetUrl ? `<p><a href="${escapeHtml(data.resetUrl)}" style="color:#34313A;">Choose a new password</a></p>` : ''}`,
+      ? `<p>Vous avez demandé à réinitialiser votre mot de passe KILNIE.</p>${safeResetUrl ? `<p><a href="${escapeHtml(safeResetUrl)}" style="color:#34313A;">Choisir un nouveau mot de passe</a></p>` : ''}`
+      : `<p>You requested a password reset for your KILNIE account.</p>${safeResetUrl ? `<p><a href="${escapeHtml(safeResetUrl)}" style="color:#34313A;">Choose a new password</a></p>` : ''}`,
     lang
   );
   const text = lang === 'fr'

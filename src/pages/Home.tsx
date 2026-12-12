@@ -164,8 +164,8 @@ export const Home: React.FC = () => {
 
               <div className="relative rounded-3xl overflow-hidden shadow-2xl border-4 border-white">
                 <BoutiqueImage
-                  src={EDITORIAL_ASSETS.whiteEditorial}
-                  alt="KILNIE editorial fashion"
+                  src={EDITORIAL_ASSETS.y2kHeroTeen}
+                  alt="KILNIE soft Y2K streetwear editorial"
                   className="w-full h-[450px] sm:h-[550px] object-cover hover:scale-105 transition-transform duration-700"
                   placeholderClassName="w-full h-[450px] sm:h-[550px]"
                 />
@@ -322,10 +322,10 @@ export const Home: React.FC = () => {
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           {[
-            EDITORIAL_ASSETS.pinkCardigan,
-            EDITORIAL_ASSETS.pastelBlueHoodie,
-            EDITORIAL_ASSETS.whiteOversizedTee,
-            EDITORIAL_ASSETS.pinkSweatshirt,
+            EDITORIAL_ASSETS.y2kTeenBlack1,
+            EDITORIAL_ASSETS.y2kTeenBlack2,
+            EDITORIAL_ASSETS.y2kStreetwear1,
+            EDITORIAL_ASSETS.y2kStreetwear2,
           ].map((url, idx) => (
             <motion.div
               key={idx}
@@ -345,6 +345,54 @@ export const Home: React.FC = () => {
           ))}
         </div>
       </section>
+
+      {/* Teen Soft Pinterest Campaign Posters */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-10">
+        <div className="text-center max-w-2xl mx-auto space-y-3">
+          <span className="text-xs uppercase tracking-[0.25em] bg-[#F7DDE8] text-[#34313A] px-4 py-1.5 rounded-full font-semibold">
+            Pinterest Teen Soft Aesthetic
+          </span>
+          <h2 className="font-serif text-3xl sm:text-4xl font-normal">Campaign Posters & Moods</h2>
+          <p className="text-sm text-[#85808A] leading-relaxed">
+            Dreamy pastel pink, pure white, and baby blue editorial moments capturing youthful coquette and clean-girl luxury.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
+          {[
+            { title: 'Soft Pink Dreams', subtitle: 'Dreamy pink editorial photography', image: EDITORIAL_ASSETS.y2kTeenBlack1 },
+            { title: 'Pretty Little Moments', subtitle: 'Youthful lifestyle imagery', image: EDITORIAL_ASSETS.prettyLittleMoments },
+            { title: 'Clean Girl Era', subtitle: 'Minimalist fashion campaign', image: EDITORIAL_ASSETS.cleanGirlEra },
+            { title: 'Blueberry Milk', subtitle: 'Pastel blue and white aesthetic', image: EDITORIAL_ASSETS.y2kTeenBlack2 },
+            { title: 'Coquette Diaries', subtitle: 'Delicate bows, ribbons & feminine details', image: EDITORIAL_ASSETS.coquetteDiaries },
+            { title: 'Everyday Softness', subtitle: 'Casual pastel outfits & natural poses', image: EDITORIAL_ASSETS.y2kStreetwear1 },
+          ].map((poster, idx) => (
+            <motion.div
+              key={poster.title}
+              initial={{ opacity: 0, y: 18 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true, amount: 0.15 }}
+              transition={{ duration: 0.4, delay: idx * 0.06 }}
+              onClick={() => navigate('shop')}
+              className="group bg-white rounded-3xl overflow-hidden border border-[#F2C6D8]/40 shadow-md hover:shadow-2xl transition-all cursor-pointer flex flex-col"
+            >
+              <div className="aspect-[4/5] overflow-hidden bg-[#FFFCF7]">
+                <BoutiqueImage
+                  src={poster.image}
+                  alt={poster.title}
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+                />
+              </div>
+              <div className="p-6 space-y-1.5 bg-gradient-to-b from-white to-[#FFFCF7]">
+                <span className="text-[10px] uppercase tracking-widest text-rose-400 font-semibold">KILNIE Campaign</span>
+                <h3 className="font-serif text-xl font-medium text-[#34313A]">{poster.title}</h3>
+                <p className="text-xs text-[#85808A]">{poster.subtitle}</p>
+              </div>
+            </motion.div>
+          ))}
+        </div>
+      </section>
+
 
       {/* Why Shop With Us */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">

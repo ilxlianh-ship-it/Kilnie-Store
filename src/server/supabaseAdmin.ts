@@ -1171,7 +1171,8 @@ export async function recordPaymentAttempt(params: {
 export async function claimWebhookEventOnce(
   eventKey: string,
   eventType: string,
-  paymentId?: string | null
+  paymentId?: string | null,
+  provider: 'saspay' | 'printful' = 'saspay'
 ): Promise<boolean> {
   if (memoryProcessedWebhooks.has(eventKey)) {
     return false;
@@ -1183,7 +1184,7 @@ export async function claimWebhookEventOnce(
         .from('processed_webhooks')
         .insert({
           event_key: eventKey,
-          provider: 'saspay',
+          provider,
           event_type: eventType,
           payment_id: paymentId || null
         });
@@ -1246,4 +1247,110 @@ export async function markCustomerDeletionRequested(userId: string): Promise<voi
       updated_at: new Date().toISOString()
     })
     .eq('user_id', userId);
+}
+
+export async function resolveDiscountPercent(rawCode?: string | null): Promise<number> {
+  const cleanCode = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
+  if (!cleanCode) return 0;
+
+  if (supabaseAdminClient) {
+    try {
+      const { data } = await supabaseAdminClient
+        .from('discount_codes')
+        .select('discount_percent, active, expires_at')
+        .eq('code', cleanCode)
+        .maybeSingle();
+      if (data && data.active) {
+        if (!data.expires_at || new Date(data.expires_at).getTime() > Date.now()) {
+          const pct = Number(data.discount_percent);
+          if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+            return pct / 100;
+          }
+        }
+      }
+    } catch {
+      // Fallback to built-in promotional codes if table is unavailable
+    }
+  }
+
+  if (cleanCode === 'KILNIE10') return 0.1;
+  if (cleanCode === 'WELCOME20') return 0.2;
+  return 0;
+}
+
+export async function claimOrderForPrintful(orderId: string): Promise<boolean> {
+  if (!supabaseAdminClient) {
+    const idx = memoryOrders.findIndex(
+      o =>
+        o.orderId === orderId &&
+        o.paymentStatus === 'paid' &&
+        !o.printfulOrderId &&
+        (o.fulfillmentStatus === 'unfulfilled' || o.fulfillmentStatus === 'pending_config')
+    );
+    if (idx === -1) return false;
+    memoryOrders[idx] = { ...memoryOrders[idx], fulfillmentStatus: 'processing' };
+    return true;
+  }
+
+  const { data } = await supabaseAdminClient
+    .from('orders')
+    .update({ fulfillment_status: 'processing', updated_at: new Date().toISOString() })
+    .eq('order_id', orderId)
+    .eq('payment_status', 'paid')
+    .is('printful_order_id', null)
+    .in('fulfillment_status', ['unfulfilled', 'pending_config'])
+    .select('order_id')
+    .maybeSingle();
+
+  return Boolean(data);
+}
+
+export async function listCustomersForAdmin(): Promise<any[]> {
+  if (!supabaseAdminClient) return [];
+
+  const [profilesRes, ordersRes] = await Promise.all([
+    supabaseAdminClient
+      .from('profiles')
+      .select('id, first_name, last_name, email, country, currency, language, newsletter_subscribed, deletion_requested_at, created_at')
+      .order('created_at', { ascending: false })
+      .limit(200),
+    supabaseAdminClient
+      .from('orders')
+      .select('customer_email, total_usd, payment_status')
+  ]);
+
+  if (profilesRes.error) {
+    throw new Error(`Failed to fetch customers: ${profilesRes.error.message}`);
+  }
+
+  const orderStats = new Map<string, { count: number; totalSpentUSD: number }>();
+  for (const o of ordersRes.data || []) {
+    const em = String(o.customer_email || '').toLowerCase();
+    if (!em) continue;
+    const curr = orderStats.get(em) || { count: 0, totalSpentUSD: 0 };
+    curr.count += 1;
+    if (o.payment_status === 'paid') {
+      curr.totalSpentUSD += Number(o.total_usd || 0);
+    }
+    orderStats.set(em, curr);
+  }
+
+  return (profilesRes.data || []).map((p: any) => {
+    const em = String(p.email || '').toLowerCase();
+    const stats = orderStats.get(em) || { count: 0, totalSpentUSD: 0 };
+    return {
+      id: p.id,
+      firstName: p.first_name || '',
+      lastName: p.last_name || '',
+      email: p.email,
+      country: p.country || '',
+      currency: p.currency || 'USD',
+      language: p.language || 'en',
+      newsletterSubscribed: Boolean(p.newsletter_subscribed),
+      deletionRequestedAt: p.deletion_requested_at || null,
+      createdAt: p.created_at,
+      orderCount: stats.count,
+      totalSpentUSD: Number(stats.totalSpentUSD.toFixed(2))
+    };
+  });
 }

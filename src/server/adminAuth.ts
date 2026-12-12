@@ -1,7 +1,19 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 
-const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveNodeSessionSecret(): string {
+  const explicit = (process.env.ADMIN_SESSION_SECRET || '').trim();
+  if (explicit) return explicit;
+  const fallbackSource =
+    (process.env.ADMIN_PASSCODE || '').trim() ||
+    (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim() ||
+    (process.env.SASPAY_API_KEY || '').trim();
+  if (fallbackSource) {
+    return crypto.createHash('sha256').update(`kilnie-admin-session-v1:${fallbackSource}`).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 
 // In-memory fallback hash if Supabase is not configured yet
@@ -62,21 +74,23 @@ export function setMemoryAdminHash(hash: string): void {
 }
 
 export function signAdminToken(): string {
+  const secret = resolveNodeSessionSecret();
   const payload = JSON.stringify({
     role: 'store_owner',
     exp: Date.now() + TOKEN_TTL_MS
   });
   const encoded = Buffer.from(payload, 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
 export function verifyAdminToken(token: string): boolean {
   try {
+    const secret = resolveNodeSessionSecret();
     const parts = token.split('.');
     if (parts.length !== 2) return false;
     const [encoded, sig] = parts;
-    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+    const expectedSig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
     const a = Buffer.from(sig, 'utf8');
     const b = Buffer.from(expectedSig, 'utf8');
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;

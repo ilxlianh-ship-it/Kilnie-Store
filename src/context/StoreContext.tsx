@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { Product, CartItem, Currency, Language, UserProfile, StoreSettings, OrderRecord } from '../types';
+import { Product, CartItem, Currency, Language, UserProfile, ShippingAddress, StoreSettings, OrderRecord } from '../types';
 import { supabase } from '../lib/supabase';
 import { TRANSLATIONS } from '../i18n/translations';
 
@@ -49,6 +49,8 @@ interface StoreContextType {
   getCustomerOrders: () => Promise<OrderRecord[]>;
   logoutUser: () => Promise<void>;
   updateProfile: (updates: Partial<UserProfile>) => Promise<void>;
+  saveShippingAddress: (address: Omit<ShippingAddress, 'id'>) => Promise<{ error?: string }>;
+  deleteShippingAddress: (addressId: string) => Promise<{ error?: string }>;
 
   currentRoute: string;
   navigate: (route: string) => void;
@@ -143,15 +145,48 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!client) return;
 
     const loadProfile = async (userId: string, email: string, metadata: any) => {
-      const { data: profile } = await client
+      let { data: profile } = await client
         .from('profiles')
         .select('*')
         .eq('user_id', userId)
         .maybeSingle();
 
+      if (!profile && email) {
+        const { data: upserted } = await client
+          .from('profiles')
+          .upsert(
+            {
+              user_id: userId,
+              first_name: metadata?.first_name || 'Customer',
+              last_name: metadata?.last_name || '',
+              email: email.toLowerCase(),
+              currency,
+              language
+            },
+            { onConflict: 'user_id' }
+          )
+          .select('*')
+          .maybeSingle();
+        if (upserted) profile = upserted;
+      }
+
       const { data: addresses } = profile
-        ? await client.from('shipping_addresses').select('*').eq('profile_id', profile.id)
+        ? await client.from('shipping_addresses').select('*').eq('profile_id', profile.id).order('created_at', { ascending: false })
         : { data: [] };
+
+      if (profile) {
+        const { data: wlRow } = await client
+          .from('wishlists')
+          .select('id, wishlist_items(product_id)')
+          .eq('profile_id', profile.id)
+          .maybeSingle();
+        const dbIds: string[] = Array.isArray(wlRow?.wishlist_items)
+          ? wlRow.wishlist_items.map((w: any) => String(w.product_id)).filter(Boolean)
+          : [];
+        if (dbIds.length > 0) {
+          setWishlist(prev => Array.from(new Set([...dbIds, ...prev])));
+        }
+      }
 
       setCurrentUser({
         id: profile?.id,
@@ -309,14 +344,49 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const cartTotalItems = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   const toggleWishlist = (productId: string) => {
+    const removing = wishlist.includes(productId);
     setWishlist(prev => {
-      if (prev.includes(productId)) {
+      if (removing) {
         showToast(language === 'fr' ? 'Retiré de vos favoris.' : 'Removed from your wishlist.', 'info');
         return prev.filter(id => id !== productId);
       }
       showToast(language === 'fr' ? 'Ajouté à vos favoris.' : 'Added to your wishlist.', 'success');
       return [...prev, productId];
     });
+
+    if (supabase && currentUser?.id) {
+      (async () => {
+        try {
+          let { data: wl } = await supabase
+            .from('wishlists')
+            .select('id')
+            .eq('profile_id', currentUser.id)
+            .maybeSingle();
+          if (!wl) {
+            const { data: createdWl } = await supabase
+              .from('wishlists')
+              .upsert({ profile_id: currentUser.id }, { onConflict: 'profile_id' })
+              .select('id')
+              .maybeSingle();
+            wl = createdWl;
+          }
+          if (!wl?.id) return;
+          if (removing) {
+            await supabase
+              .from('wishlist_items')
+              .delete()
+              .eq('wishlist_id', wl.id)
+              .eq('product_id', productId);
+          } else {
+            await supabase
+              .from('wishlist_items')
+              .upsert({ wishlist_id: wl.id, product_id: productId }, { onConflict: 'wishlist_id,product_id' });
+          }
+        } catch {
+          // Non-blocking fallback to localStorage
+        }
+      })();
+    }
   };
 
   const isInWishlist = (productId: string) => wishlist.includes(productId);
@@ -369,7 +439,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       options: { data: { first_name: firstName, last_name: lastName } }
     });
     if (error) return { error: error.message };
-    if (data.user) {
+    if (data.user && data.session) {
       await supabase.from('profiles').upsert({
         user_id: data.user.id,
         first_name: firstName,
@@ -377,7 +447,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         email: email.toLowerCase(),
         currency,
         language
-      }, { onConflict: 'email' });
+      }, { onConflict: 'user_id' });
+
+      fetch('/api/customer/welcome-email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${data.session.access_token}`
+        },
+        body: JSON.stringify({ firstName, language })
+      }).catch(() => {});
     }
     setIsAuthOpen(false);
     return {
@@ -477,6 +556,59 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showToast(language === 'fr' ? 'Profil mis à jour.' : 'Profile updated successfully.', 'success');
   };
 
+  const saveShippingAddress = async (address: Omit<ShippingAddress, 'id'>): Promise<{ error?: string }> => {
+    if (!supabase || !currentUser?.id) {
+      return { error: language === 'fr' ? 'Connexion requise pour enregistrer une adresse.' : 'Sign in required to save an address.' };
+    }
+    const { data, error } = await supabase
+      .from('shipping_addresses')
+      .insert({
+        profile_id: currentUser.id,
+        full_name: address.fullName.trim(),
+        address_line: address.addressLine.trim(),
+        city: address.city.trim(),
+        postal_code: address.postalCode.trim(),
+        country: address.country.trim(),
+        phone: address.phone.trim() || null
+      })
+      .select('*')
+      .single();
+    if (error || !data) {
+      return { error: error?.message || 'Failed to save shipping address.' };
+    }
+    const saved: ShippingAddress = {
+      id: data.id,
+      fullName: data.full_name,
+      addressLine: data.address_line,
+      city: data.city,
+      postalCode: data.postal_code,
+      country: data.country,
+      phone: data.phone || ''
+    };
+    setCurrentUser(prev => prev ? { ...prev, addresses: [saved, ...prev.addresses] } : null);
+    showToast(language === 'fr' ? 'Adresse enregistrée.' : 'Shipping address saved.', 'success');
+    return {};
+  };
+
+  const deleteShippingAddress = async (addressId: string): Promise<{ error?: string }> => {
+    if (!supabase || !currentUser?.id) {
+      return { error: 'Not authenticated.' };
+    }
+    const { error } = await supabase
+      .from('shipping_addresses')
+      .delete()
+      .eq('id', addressId)
+      .eq('profile_id', currentUser.id);
+    if (error) {
+      return { error: error.message };
+    }
+    setCurrentUser(prev =>
+      prev ? { ...prev, addresses: prev.addresses.filter(a => a.id !== addressId) } : null
+    );
+    showToast(language === 'fr' ? 'Adresse supprimée.' : 'Address removed.', 'info');
+    return {};
+  };
+
   const applyDiscount = (code: string) => {
     const clean = code.trim().toUpperCase();
     if (clean === 'KILNIE10' || clean === 'WELCOME20') {
@@ -525,6 +657,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       getCustomerOrders,
       logoutUser,
       updateProfile,
+      saveShippingAddress,
+      deleteShippingAddress,
       currentRoute,
       navigate,
       selectedProductId,

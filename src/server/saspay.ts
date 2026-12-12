@@ -25,7 +25,9 @@ export function redactSecretTokens(input: string): string {
   return String(input || '')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\b(sk_(?:test|live)_[A-Za-z0-9_-]+)\b/g, '[REDACTED_KEY]')
-    .replace(/\b(whsec_[A-Za-z0-9_-]+)\b/g, '[REDACTED_SECRET]');
+    .replace(/\b(whsec_[A-Za-z0-9_-]+)\b/g, '[REDACTED_SECRET]')
+    .replace(/\b(re_[A-Za-z0-9_-]{12,})\b/g, '[REDACTED_RESEND_KEY]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]');
 }
 
 function isAllowedSasPayApiBaseUrl(rawUrl: string): boolean {
@@ -309,6 +311,14 @@ export async function createSasPayCheckoutSession(
   }
 }
 
+export function formatSasPayAmount(amount: number, currency: string): string {
+  const cleanCurrency = String(currency || 'USD').trim().toUpperCase();
+  if (cleanCurrency === 'XOF') {
+    return String(Math.round(amount));
+  }
+  return Number(amount).toFixed(2);
+}
+
 export async function getSasPayCheckoutSessionStatus(
   saspaySessionId: string,
   env?: SasPayEnv
@@ -356,8 +366,15 @@ export async function getSasPayCheckoutSessionStatus(
     }
 
     const payload = json?.data ?? json;
-    let transactionId = payload?.transaction_id ? String(payload.transaction_id).trim() : null;
-    let metadata: Record<string, any> | null = null;
+    let transactionId = payload?.transaction_id
+      ? String(payload.transaction_id).trim()
+      : typeof payload?.transaction === 'string'
+      ? payload.transaction.trim()
+      : payload?.transaction?.id
+      ? String(payload.transaction.id).trim()
+      : null;
+    let metadata: Record<string, any> | null =
+      payload?.metadata && typeof payload.metadata === 'object' ? payload.metadata : null;
 
     // If session detail is needed to resolve transaction UUID when status is terminal or missing transaction_id
     if (!transactionId) {

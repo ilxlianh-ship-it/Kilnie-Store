@@ -122,16 +122,26 @@ export const TrackOrderPage: React.FC = () => {
                   <p className="font-semibold text-sm">{order.trackingNumber}</p>
                 </div>
               </div>
-              {order.trackingUrl && (
-                <a
-                  href={order.trackingUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#34313A] text-white rounded-full text-xs font-medium hover:bg-black"
-                >
-                  {language === 'fr' ? 'Suivre le colis' : 'Track Carrier'} <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              )}
+              {(() => {
+                try {
+                  const u = order.trackingUrl ? new URL(order.trackingUrl) : null;
+                  if (u && (u.protocol === 'https:' || u.protocol === 'http:')) {
+                    return (
+                      <a
+                        href={u.toString()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#34313A] text-white rounded-full text-xs font-medium hover:bg-black"
+                      >
+                        {language === 'fr' ? 'Suivre le colis' : 'Track Carrier'} <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    );
+                  }
+                } catch {
+                  return null;
+                }
+                return null;
+              })()}
             </div>
           )}
 

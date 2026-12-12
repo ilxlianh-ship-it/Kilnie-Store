@@ -1,4 +1,6 @@
-export interface WorkerAuthEnv {
+import crypto from 'crypto';
+
+export interface ServerlessAuthEnv {
   ADMIN_PASSCODE?: string;
   ADMIN_SESSION_SECRET?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
@@ -7,6 +9,16 @@ export interface WorkerAuthEnv {
 
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 const PBKDF2_ITERATIONS = 100_000;
+
+function readAuthEnv(key: keyof ServerlessAuthEnv, env?: ServerlessAuthEnv): string {
+  if (env && typeof env[key] === 'string') {
+    return String(env[key]).trim();
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+    return String(process.env[key]).trim();
+  }
+  return '';
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -53,12 +65,12 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export function getEnvAdminPasscode(env: WorkerAuthEnv): string {
-  return (env.ADMIN_PASSCODE || '').trim();
+export function getEnvAdminPasscodeWeb(env?: ServerlessAuthEnv): string {
+  return readAuthEnv('ADMIN_PASSCODE', env);
 }
 
-export function verifyEnvPasscode(candidate: string, env: WorkerAuthEnv): boolean {
-  const expected = getEnvAdminPasscode(env);
+export function verifyEnvPasscodeWeb(candidate: string, env?: ServerlessAuthEnv): boolean {
+  const expected = getEnvAdminPasscodeWeb(env);
   if (!expected || !candidate) return false;
   return timingSafeEqualStrings(candidate, expected);
 }
@@ -88,46 +100,62 @@ export async function hashPasswordWeb(password: string): Promise<string> {
 }
 
 export async function verifyPasswordWeb(password: string, storedHash: string): Promise<boolean> {
-  if (!storedHash.startsWith('pbkdf2_sha256:')) {
-    return false;
-  }
-  const parts = storedHash.split(':');
-  if (parts.length !== 4) return false;
-  const iterations = Number(parts[1]);
-  const salt = hexToBytes(parts[2]);
-  const expectedHex = parts[3];
-  if (!Number.isInteger(iterations) || iterations < 10_000 || !salt || !expectedHex) {
-    return false;
+  if (storedHash.startsWith('pbkdf2_sha256:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 4) return false;
+    const iterations = Number(parts[1]);
+    const salt = hexToBytes(parts[2]);
+    const expectedHex = parts[3];
+    if (!Number.isInteger(iterations) || iterations < 10_000 || !salt || !expectedHex) {
+      return false;
+    }
+
+    const encoder = new TextEncoder();
+    const baseKey = await globalThis.crypto.subtle.importKey(
+      'raw',
+      encoder.encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derived = await globalThis.crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: salt as BufferSource,
+        iterations,
+        hash: 'SHA-256'
+      },
+      baseKey,
+      (expectedHex.length / 2) * 8
+    );
+    const derivedHex = bytesToHex(new Uint8Array(derived));
+    return timingSafeEqualStrings(derivedHex, expectedHex.toLowerCase());
   }
 
-  const encoder = new TextEncoder();
-  const baseKey = await globalThis.crypto.subtle.importKey(
-    'raw',
-    encoder.encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits']
-  );
-  const derived = await globalThis.crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: salt as BufferSource,
-      iterations,
-      hash: 'SHA-256'
-    },
-    baseKey,
-    (expectedHex.length / 2) * 8
-  );
-  const derivedHex = bytesToHex(new Uint8Array(derived));
-  return timingSafeEqualStrings(derivedHex, expectedHex.toLowerCase());
+  // Legacy Node scrypt hash compatibility (`<salt>:<hex>`) for Netlify Functions Node runtime
+  const parts = storedHash.split(':');
+  if (parts.length === 2 && typeof crypto.scryptSync === 'function') {
+    try {
+      const [salt, expectedHex] = parts;
+      const expectedBuf = Buffer.from(expectedHex, 'hex');
+      if (expectedBuf.length === 0) return false;
+      const derived = crypto.scryptSync(password, salt, expectedBuf.length);
+      if (derived.length !== expectedBuf.length) return false;
+      return crypto.timingSafeEqual(derived, expectedBuf);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
-async function resolveSigningKey(env: WorkerAuthEnv): Promise<CryptoKey | null> {
-  const explicit = (env.ADMIN_SESSION_SECRET || '').trim();
+async function resolveSigningKey(env?: ServerlessAuthEnv): Promise<CryptoKey | null> {
+  const explicit = readAuthEnv('ADMIN_SESSION_SECRET', env);
   const fallbackSource =
-    (env.ADMIN_PASSCODE || '').trim() ||
-    (env.SUPABASE_SERVICE_ROLE_KEY || '').trim() ||
-    (env.SASPAY_API_KEY || '').trim();
+    readAuthEnv('ADMIN_PASSCODE', env) ||
+    readAuthEnv('SUPABASE_SERVICE_ROLE_KEY', env) ||
+    readAuthEnv('SASPAY_API_KEY', env);
 
   if (!explicit && !fallbackSource) {
     return null;
@@ -152,7 +180,7 @@ async function resolveSigningKey(env: WorkerAuthEnv): Promise<CryptoKey | null> 
   );
 }
 
-export async function signAdminTokenWeb(env: WorkerAuthEnv): Promise<string | null> {
+export async function signAdminTokenWeb(env?: ServerlessAuthEnv): Promise<string | null> {
   const key = await resolveSigningKey(env);
   if (!key) return null;
 
@@ -167,7 +195,7 @@ export async function signAdminTokenWeb(env: WorkerAuthEnv): Promise<string | nu
   return `${encoded}.${sig}`;
 }
 
-export async function verifyAdminTokenWeb(token: string, env: WorkerAuthEnv): Promise<boolean> {
+export async function verifyAdminTokenWeb(token: string, env?: ServerlessAuthEnv): Promise<boolean> {
   try {
     const key = await resolveSigningKey(env);
     if (!key) return false;

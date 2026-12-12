@@ -1,68 +1,62 @@
-# KILNIE Storefront & Cloudflare Worker Deployment Guide
+# KILNIE Storefront & Netlify Deployment Guide
 
 ## 1. Supabase Database Setup
 1. Open your Supabase project SQL Editor.
-2. Execute the schema in `src/db/schema.sql`. This creates all normalized tables (`products`, `product_variants`, `product_costs`, `orders`, `order_items`, `checkout_sessions`, `payments`, `processed_webhooks`, `profiles`, `store_settings`, `contact_messages`, etc.) and enforces strict Row Level Security (RLS).
+2. Execute the schema in `src/db/schema.sql`. This creates all normalized tables (`products`, `product_variants`, `product_costs`, `orders`, `order_items`, `checkout_sessions`, `payments`, `processed_webhooks`, `profiles`, `shipping_addresses`, `wishlists`, `wishlist_items`, `store_settings`, `contact_messages`, `discount_codes`, plus the `avatars` Storage bucket and RLS policies).
 3. Copy your Project URL (`https://<project-ref>.supabase.co`), `anon` public key, and `service_role` secret key from **Project Settings -> API**.
+4. In **Supabase Auth -> URL Configuration**, set Site URL to `https://kilniestore.netlify.app` and add `https://kilniestore.netlify.app/**` to Redirect URLs so password recovery emails return cleanly.
 
-## 2. Deployment Architecture (Cloudflare Workers)
-KILNIE is configured as a **full-stack Cloudflare Worker (`kilnie-store`)** in `wrangler.jsonc`:
-- **Worker entrypoint:** `./worker/index.ts` (handles all `/api/*` endpoints using Web-Standard APIs and `env` bindings)
-- **Static & SPA frontend:** `./dist` served via the `ASSETS` binding with `not_found_handling: "single-page-application"`
-- **API routing:** `run_worker_first: ["/api/*"]` executes the Worker before static assets for every API request
+## 2. Deployment Architecture (Netlify + Netlify Functions)
+KILNIE is configured in `netlify.toml` as a full-stack Netlify application:
+- **Frontend build command:** `npm run build:netlify` (`vite build`)
+- **Publish directory:** `dist` (strictly client assets — zero backend secrets or `server.js`)
+- **Serverless backend functions:** `netlify/functions/` (`node_bundler = "esbuild"`)
+  - `netlify/functions/saspay-webhook.ts` -> `/api/webhooks/saspay` (`GET`, `HEAD`, `OPTIONS`, and HMAC-verified `POST`)
+  - `netlify/functions/printful-webhook.ts` -> `/api/webhooks/printful` (`GET`, `HEAD`, `OPTIONS`, and HMAC-verified `POST`)
+  - `netlify/functions/api.ts` -> all `/api/*` storefront, cart, checkout, payment verification, customer, and admin endpoints
 
-## 3. Configure Server Secrets (Never Prefix Secrets with `VITE_` or `NEXT_PUBLIC_`)
-Because `kilnie-store` now deploys with an executable Worker script (`./worker/index.ts`), Cloudflare accepts encrypted runtime secrets and environment variables bound to `env`.
+## 3. Netlify Environment Variables
+Configure these in **Netlify -> Site configuration -> Environment variables**:
 
-Set each required secret on the `kilnie-store` Worker:
+**Server-only variables (Functions runtime — NEVER prefix with `VITE_`):**
+- `APP_URL=https://kilniestore.netlify.app`
+- `SASPAY_API_KEY` (`sk_test_...` for sandbox, `sk_live_...` for live)
+- `SASPAY_WEBHOOK_SECRET` (webhook signing secret from SasPay dashboard)
+- `SASPAY_ENVIRONMENT` (`sandbox` or `live`)
+- `SASPAY_API_BASE_URL` (`https://sandbox-api.saspay.me/api/v1` or `https://api.saspay.me/api/v1`)
+- `PRINTFUL_API_KEY`
+- `PRINTFUL_STORE_ID` (recommended when using an account-level Printful token)
+- `PRINTFUL_WEBHOOK_SECRET`
+- `SUPABASE_URL` (`https://<project-ref>.supabase.co`)
+- `SUPABASE_SERVICE_ROLE_KEY`
+- `ADMIN_PASSCODE`
+- `ADMIN_SESSION_SECRET` (long random string, e.g. 64 hex characters)
+- `RESEND_API_KEY`
+- `EMAIL_FROM` (verified sender address in Resend, e.g. `KILNIE Atelier <concierge@yourdomain.com>`)
 
-```bash
-npx wrangler secret put SASPAY_API_KEY
-npx wrangler secret put SASPAY_WEBHOOK_SECRET
-npx wrangler secret put SASPAY_API_BASE_URL
-npx wrangler secret put SASPAY_ENVIRONMENT
-npx wrangler secret put PRINTFUL_API_KEY
-npx wrangler secret put SUPABASE_URL
-npx wrangler secret put SUPABASE_SERVICE_ROLE_KEY
-```
+**Frontend public build variables:**
+- `VITE_SUPABASE_URL`
+- `VITE_SUPABASE_ANON_KEY`
 
-Recommended optional secrets/variables:
+Trigger a fresh **Clear cache and deploy site** in Netlify after saving environment variables so Vite rebuilds with `VITE_SUPABASE_*` and Functions receive updated secrets.
 
-```bash
-npx wrangler secret put APP_URL
-npx wrangler secret put ADMIN_PASSCODE
-npx wrangler secret put ADMIN_SESSION_SECRET
-npx wrangler secret put PRINTFUL_STORE_ID
-npx wrangler secret put PRINTFUL_WEBHOOK_SECRET
-npx wrangler secret put RESEND_API_KEY
-npx wrangler secret put EMAIL_FROM
-```
+## 4. Webhook Registration
+Register these exact HTTPS URLs in your provider dashboards:
+- **SasPay Webhook URL:** `https://kilniestore.netlify.app/api/webhooks/saspay`
+  - Events: `transaction.success`, `transaction.failed`, `transaction.cancelled`, `transaction.created`
+  - Copy the SasPay webhook signing secret into `SASPAY_WEBHOOK_SECRET` on Netlify.
+- **Printful Webhook URL:** `https://kilniestore.netlify.app/api/webhooks/printful`
+  - Events: `package_shipped`, `order_updated`, `order_canceled`
+  - Copy the Printful webhook secret into `PRINTFUL_WEBHOOK_SECRET` on Netlify.
 
-Note on client-side public Supabase auth keys (`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`): set these at frontend build time (for example in `.env.production` or CI build env) — never place private keys (`SASPAY_*`, `PRINTFUL_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `ADMIN_*`) in `VITE_` variables.
-
-## 4. Build & Deploy to Cloudflare Workers
-```bash
-npx vite build
-npx wrangler deploy
-```
-
-## 5. Local Development & Node.js Preview
+## 5. Local Development
 ```bash
 npm install
 npm run dev
 ```
-For standalone Node.js hosting:
-```bash
-npm run build
-npm start
-```
 
-## 6. Webhooks Registration
-Register these HTTPS URLs in your provider dashboards:
-- **SasPay Webhook:** `https://kilnie-store.ilx-lianh.workers.dev/api/webhooks/saspay` (subscribe to `transaction.success`, `transaction.failed`, `transaction.cancelled`, `transaction.created`)
-- **Printful Webhook:** `https://kilnie-store.ilx-lianh.workers.dev/api/webhooks/printful`
-
-## 7. First-Time Catalog Sync
-1. Visit `/admin` directly (intentionally hidden from public navigation).
-2. Authenticate using `ADMIN_PASSCODE` (or complete the one-time owner password setup).
-3. Click **Sync Products from Printful**, set your retail prices, review descriptions/images, and toggle **Published on Storefront**.
+## 6. First-Time Store Setup
+1. Visit `https://kilniestore.netlify.app/admin` directly (hidden from storefront navigation).
+2. Sign in with `ADMIN_PASSCODE` (or initialize owner credentials on first launch).
+3. Verify Printful, Supabase, SasPay, and Resend status badges in the dashboard.
+4. Click **Sync Products from Printful**, set your retail prices, and toggle **Published on Storefront**.

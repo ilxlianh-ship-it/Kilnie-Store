@@ -1,13 +1,47 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
-import { OrderRecord } from '../types';
-import { User, Package, Heart, MapPin, Settings as SettingsIcon, LogOut, Truck, ExternalLink } from 'lucide-react';
+import { OrderRecord, Product } from '../types';
+import { User, Package, Heart, MapPin, Settings as SettingsIcon, LogOut, Truck, ExternalLink, Plus, Trash2 } from 'lucide-react';
+
+function getSafeExternalUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
 
 export const AccountPage: React.FC = () => {
-  const { currentUser, logoutUser, navigate, wishlist, viewProductDetail, getCustomerOrders, formatPrice, language } = useStore();
+  const {
+    currentUser,
+    logoutUser,
+    navigate,
+    wishlist,
+    toggleWishlist,
+    viewProductDetail,
+    getCustomerOrders,
+    saveShippingAddress,
+    deleteShippingAddress,
+    formatPrice,
+    language
+  } = useStore();
   const [activeTab, setActiveTab] = useState<'profile' | 'orders' | 'wishlist' | 'addresses'>('profile');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
+  const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
+  const [showAddressForm, setShowAddressForm] = useState(false);
+  const [savingAddress, setSavingAddress] = useState(false);
+  const [addrError, setAddrError] = useState('');
+  const [addrForm, setAddrForm] = useState({
+    fullName: '',
+    addressLine: '',
+    city: '',
+    postalCode: '',
+    country: 'United States',
+    phone: ''
+  });
 
   useEffect(() => {
     if (currentUser && activeTab === 'orders') {
@@ -20,6 +54,38 @@ export const AccountPage: React.FC = () => {
         .catch(() => setOrdersLoading(false));
     }
   }, [currentUser, activeTab]);
+
+  useEffect(() => {
+    if (activeTab === 'wishlist' && wishlist.length > 0 && catalogProducts.length === 0) {
+      fetch('/api/products')
+        .then(res => res.json())
+        .then(data => {
+          if (Array.isArray(data)) setCatalogProducts(data);
+        })
+        .catch(() => {});
+    }
+  }, [activeTab, wishlist.length]);
+
+  const handleAddAddress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddrError('');
+    setSavingAddress(true);
+    const res = await saveShippingAddress(addrForm);
+    setSavingAddress(false);
+    if (res.error) {
+      setAddrError(res.error);
+      return;
+    }
+    setAddrForm({
+      fullName: '',
+      addressLine: '',
+      city: '',
+      postalCode: '',
+      country: currentUser?.country || 'United States',
+      phone: ''
+    });
+    setShowAddressForm(false);
+  };
 
   if (!currentUser) {
     return (
@@ -150,41 +216,44 @@ export const AccountPage: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-4">
-                {orders.map(ord => (
-                  <div key={ord.orderId} className="p-5 bg-[#FFFCF7] rounded-2xl border border-[#F2C6D8]/50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-sm">{ord.orderId}</span>
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#F7DDE8] text-[#34313A]">
-                          {ord.paymentStatus}
-                        </span>
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-white border border-[#F2C6D8] text-[#85808A]">
-                          {ord.fulfillmentStatus}
-                        </span>
+                {orders.map(ord => {
+                  const safeTrackUrl = getSafeExternalUrl(ord.trackingUrl);
+                  return (
+                    <div key={ord.orderId} className="p-5 bg-[#FFFCF7] rounded-2xl border border-[#F2C6D8]/50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-sm">{ord.orderId}</span>
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#F7DDE8] text-[#34313A]">
+                            {ord.paymentStatus}
+                          </span>
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-white border border-[#F2C6D8] text-[#85808A]">
+                            {ord.fulfillmentStatus}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#85808A]">
+                          {new Date(ord.createdAt).toLocaleDateString()} • {ord.items.length} item(s) • <b>{formatPrice(ord.totalUSD)}</b>
+                        </p>
                       </div>
-                      <p className="text-xs text-[#85808A]">
-                        {new Date(ord.createdAt).toLocaleDateString()} • {ord.items.length} item(s) • <b>{formatPrice(ord.totalUSD)}</b>
-                      </p>
+                      <div className="flex items-center gap-3">
+                        {ord.trackingNumber && (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-[#34313A]">
+                            <Truck className="w-3.5 h-3.5 text-rose-400" /> {ord.trackingNumber}
+                          </span>
+                        )}
+                        {safeTrackUrl && (
+                          <a
+                            href={safeTrackUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-4 py-2 bg-[#34313A] text-white rounded-full text-xs font-medium"
+                          >
+                            Track <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-3">
-                      {ord.trackingNumber && (
-                        <span className="inline-flex items-center gap-1 text-xs font-medium text-[#34313A]">
-                          <Truck className="w-3.5 h-3.5 text-rose-400" /> {ord.trackingNumber}
-                        </span>
-                      )}
-                      {ord.trackingUrl && (
-                        <a
-                          href={ord.trackingUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 px-4 py-2 bg-[#34313A] text-white rounded-full text-xs font-medium"
-                        >
-                          Track <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -204,37 +273,169 @@ export const AccountPage: React.FC = () => {
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
-                {wishlist.map(id => (
-                  <div
-                    key={id}
-                    onClick={() => viewProductDetail(id)}
-                    className="p-4 rounded-2xl border border-stone-200 cursor-pointer hover:shadow-md transition-shadow flex items-center gap-4"
-                  >
-                    <span className="text-sm font-medium">{language === 'fr' ? 'Voir l’article' : 'View Saved Item'}</span>
-                  </div>
-                ))}
+                {wishlist.map(id => {
+                  const prod = catalogProducts.find(p => p.id === id);
+                  return (
+                    <div
+                      key={id}
+                      onClick={() => viewProductDetail(id)}
+                      className="p-4 rounded-2xl border border-[#F2C6D8]/50 bg-[#FFFCF7] cursor-pointer hover:shadow-md transition-shadow flex items-center justify-between gap-4"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        {prod?.images?.[0] ? (
+                          <img
+                            src={prod.images[0]}
+                            alt={prod.name}
+                            className="w-14 h-16 object-cover rounded-xl shrink-0"
+                          />
+                        ) : (
+                          <div className="w-14 h-16 rounded-xl bg-[#F7DDE8]/40 flex items-center justify-center shrink-0">
+                            <Heart className="w-4 h-4 text-[#85808A]" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-[#34313A] truncate">
+                            {prod ? prod.name : (language === 'fr' ? 'Voir l’article' : 'View Saved Item')}
+                          </p>
+                          {prod && (
+                            <p className="text-xs text-[#85808A] mt-0.5">{formatPrice(prod.price)}</p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleWishlist(id);
+                        }}
+                        className="p-2 rounded-full hover:bg-rose-50 text-rose-400 shrink-0"
+                        title={language === 'fr' ? 'Retirer' : 'Remove'}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
         )}
 
         {activeTab === 'addresses' && (
-          <div className="space-y-4">
-            <h3 className="font-serif text-xl font-medium">
-              {language === 'fr' ? 'Adresses enregistrées' : 'Saved Shipping Addresses'}
-            </h3>
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <h3 className="font-serif text-xl font-medium">
+                {language === 'fr' ? 'Adresses enregistrées' : 'Saved Shipping Addresses'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddressForm(!showAddressForm)}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-[#34313A] text-white rounded-full text-xs font-semibold hover:bg-black transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {language === 'fr' ? 'Ajouter une adresse' : 'Add Address'}
+              </button>
+            </div>
+
+            {showAddressForm && (
+              <form onSubmit={handleAddAddress} className="p-6 bg-[#FFFCF7] rounded-2xl border border-[#F2C6D8] space-y-4 max-w-2xl">
+                {addrError && (
+                  <p className="text-xs text-rose-600 bg-rose-50 p-3 rounded-xl">{addrError}</p>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <input
+                    type="text"
+                    required
+                    placeholder={language === 'fr' ? 'Nom complet' : 'Full Name'}
+                    value={addrForm.fullName}
+                    onChange={(e) => setAddrForm({ ...addrForm, fullName: e.target.value })}
+                    className="px-4 py-3 bg-white border border-[#F2C6D8] rounded-xl text-sm"
+                  />
+                  <input
+                    type="tel"
+                    placeholder={language === 'fr' ? 'Téléphone' : 'Phone'}
+                    value={addrForm.phone}
+                    onChange={(e) => setAddrForm({ ...addrForm, phone: e.target.value })}
+                    className="px-4 py-3 bg-white border border-[#F2C6D8] rounded-xl text-sm"
+                  />
+                </div>
+                <input
+                  type="text"
+                  required
+                  placeholder={language === 'fr' ? 'Adresse postale' : 'Street Address'}
+                  value={addrForm.addressLine}
+                  onChange={(e) => setAddrForm({ ...addrForm, addressLine: e.target.value })}
+                  className="w-full px-4 py-3 bg-white border border-[#F2C6D8] rounded-xl text-sm"
+                />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <input
+                    type="text"
+                    required
+                    placeholder={language === 'fr' ? 'Ville' : 'City'}
+                    value={addrForm.city}
+                    onChange={(e) => setAddrForm({ ...addrForm, city: e.target.value })}
+                    className="px-4 py-3 bg-white border border-[#F2C6D8] rounded-xl text-sm"
+                  />
+                  <input
+                    type="text"
+                    required
+                    placeholder={language === 'fr' ? 'Code postal' : 'Postal Code'}
+                    value={addrForm.postalCode}
+                    onChange={(e) => setAddrForm({ ...addrForm, postalCode: e.target.value })}
+                    className="px-4 py-3 bg-white border border-[#F2C6D8] rounded-xl text-sm"
+                  />
+                  <input
+                    type="text"
+                    required
+                    placeholder={language === 'fr' ? 'Pays' : 'Country'}
+                    value={addrForm.country}
+                    onChange={(e) => setAddrForm({ ...addrForm, country: e.target.value })}
+                    className="px-4 py-3 bg-white border border-[#F2C6D8] rounded-xl text-sm"
+                  />
+                </div>
+                <div className="flex gap-3">
+                  <button
+                    type="submit"
+                    disabled={savingAddress}
+                    className="px-6 py-2.5 bg-[#34313A] text-white rounded-full text-xs font-semibold disabled:opacity-50"
+                  >
+                    {savingAddress ? '...' : (language === 'fr' ? 'Enregistrer' : 'Save Address')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddressForm(false)}
+                    className="px-5 py-2.5 text-xs font-medium text-[#85808A]"
+                  >
+                    {language === 'fr' ? 'Annuler' : 'Cancel'}
+                  </button>
+                </div>
+              </form>
+            )}
+
             {currentUser.addresses.length === 0 ? (
               <p className="text-sm text-[#85808A]">
                 {language === 'fr' ? 'Aucune adresse enregistrée.' : 'No saved shipping addresses yet.'}
               </p>
             ) : (
-              currentUser.addresses.map((addr, idx) => (
-                <div key={idx} className="p-6 bg-[#FFFCF7] rounded-2xl border border-[#F2C6D8]/50 space-y-1">
-                  <p className="font-semibold text-sm">{addr.fullName}</p>
-                  <p className="text-xs text-[#85808A]">{addr.addressLine}, {addr.city}, {addr.postalCode}, {addr.country}</p>
-                  <p className="text-xs text-[#85808A]">Phone: {addr.phone}</p>
-                </div>
-              ))
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {currentUser.addresses.map((addr) => (
+                  <div key={addr.id} className="p-6 bg-[#FFFCF7] rounded-2xl border border-[#F2C6D8]/50 flex items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <p className="font-semibold text-sm">{addr.fullName}</p>
+                      <p className="text-xs text-[#85808A]">{addr.addressLine}, {addr.city}, {addr.postalCode}, {addr.country}</p>
+                      {addr.phone && <p className="text-xs text-[#85808A]">Phone: {addr.phone}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => deleteShippingAddress(addr.id)}
+                      className="p-2 text-rose-500 hover:bg-rose-50 rounded-full"
+                      title={language === 'fr' ? 'Supprimer' : 'Delete'}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         )}

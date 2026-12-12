@@ -127,14 +127,25 @@ function parseColorAndSize(variantName: string, catalogVariant?: any): { color: 
 }
 
 export async function fetchPrintfulSyncProducts(env?: PrintfulEnv): Promise<SyncedProductInput[]> {
-  const { apiKey } = getPrintfulConfig(env);
+  const { apiKey, storeId } = getPrintfulConfig(env);
   if (!apiKey) {
     throw new Error('PRINTFUL_API_KEY is not configured.');
   }
 
-  const headers = buildPrintfulHeaders(env);
-  const listRes = await fetch('https://api.printful.com/store/products?limit=100', { headers });
-  const listJson = await listRes.json();
+  let headers = buildPrintfulHeaders(env);
+  let listRes = await fetch('https://api.printful.com/store/products?limit=100', { headers });
+  let listJson = await listRes.json().catch(() => ({}));
+
+  if (!listRes.ok && !storeId) {
+    const storesRes = await fetch('https://api.printful.com/stores', { headers });
+    const storesJson = await storesRes.json().catch(() => ({}));
+    const firstStoreId = Array.isArray(storesJson?.result) && storesJson.result[0]?.id ? String(storesJson.result[0].id) : '';
+    if (firstStoreId) {
+      headers = { ...headers, 'X-PF-Store-Id': firstStoreId };
+      listRes = await fetch('https://api.printful.com/store/products?limit=100', { headers });
+      listJson = await listRes.json().catch(() => ({}));
+    }
+  }
 
   if (!listRes.ok) {
     throw new Error(listJson?.error?.message || listJson?.result || `Printful API error (${listRes.status})`);
@@ -148,7 +159,7 @@ export async function fetchPrintfulSyncProducts(env?: PrintfulEnv): Promise<Sync
     if (summary.is_ignored) continue;
 
     const detailRes = await fetch(`https://api.printful.com/store/products/${summary.id}`, { headers });
-    const detailJson = await detailRes.json();
+    const detailJson = await detailRes.json().catch(() => ({}));
     if (!detailRes.ok || !detailJson?.result) {
       continue;
     }
@@ -177,7 +188,7 @@ export async function fetchPrintfulSyncProducts(env?: PrintfulEnv): Promise<Sync
       if (!catalogVariant) {
         try {
           const catRes = await fetch(`https://api.printful.com/products/variant/${catalogVariantId}`, { headers });
-          const catJson = await catRes.json();
+          const catJson = await catRes.json().catch(() => ({}));
           if (catRes.ok && catJson?.result?.variant) {
             catalogVariant = catJson.result.variant;
             catalogVariantCache.set(catalogVariantId, catalogVariant);

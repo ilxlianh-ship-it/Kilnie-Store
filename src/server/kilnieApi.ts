@@ -1,17 +1,19 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import type { Product, OrderRecord } from '../src/types';
-import { getExchangeRates, SupportedCurrency } from '../src/server/fxRates';
+import type { Product, OrderRecord } from '../types';
+import { getExchangeRates, SupportedCurrency } from './fxRates';
 import {
   SasPayEnv,
   redactSecretTokens,
   isSasPayConfigured,
+  getSasPayConfig,
   getSasPayCapabilities,
   testSasPayConnection,
   createSasPayCheckoutSession,
   getSasPayCheckoutSessionStatus,
   verifySasPayPayment,
-  verifySasPayWebhookSignature
-} from '../src/server/saspay';
+  verifySasPayWebhookSignature,
+  formatSasPayAmount
+} from './saspay';
 import {
   PrintfulEnv,
   isPrintfulConfigured,
@@ -21,46 +23,72 @@ import {
   createPrintfulOrder,
   fetchPrintfulOrderStatus,
   verifyPrintfulWebhookSignature
-} from '../src/server/printful';
-import { EmailEnv, isEmailConfigured, sendTransactionalEmail } from '../src/server/emails';
+} from './printful';
+import { EmailEnv, isEmailConfigured, sendTransactionalEmail } from './emails';
 import {
-  WorkerAuthEnv,
-  getEnvAdminPasscode,
-  verifyEnvPasscode,
+  ServerlessAuthEnv,
+  getEnvAdminPasscodeWeb,
+  verifyEnvPasscodeWeb,
   hashPasswordWeb,
   verifyPasswordWeb,
   signAdminTokenWeb,
   verifyAdminTokenWeb
-} from './auth';
+} from './serverlessAuth';
 import {
-  WorkerSupabaseEnv,
-  getWorkerSupabaseClient,
-  testWorkerSupabaseConnection,
-  getWorkerStoreSettings,
-  getAllWorkerProducts,
-  getWorkerProductById,
-  upsertWorkerSyncedProducts,
+  ServerlessSupabaseEnv,
+  getServerlessSupabaseClient,
+  testServerlessSupabaseConnection,
+  getServerlessStoreSettings,
+  resolveServerlessDiscountPercent,
+  getAllServerlessProducts,
+  getServerlessProductById,
+  upsertServerlessSyncedProducts,
   mapOrderRow,
   mapCheckoutSessionRow
-} from './supabase';
+} from './serverlessSupabase';
 
-export interface AssetFetcher {
-  fetch(input: Request | string, init?: RequestInit): Promise<Response>;
-}
-
-export interface ExecutionContext {
-  waitUntil(promise: Promise<unknown>): void;
-  passThroughOnException(): void;
-}
-
-export interface Env
+export interface KilnieEnv
   extends SasPayEnv,
     PrintfulEnv,
     EmailEnv,
-    WorkerAuthEnv,
-    WorkerSupabaseEnv {
-  ASSETS: AssetFetcher;
+    ServerlessAuthEnv,
+    ServerlessSupabaseEnv {
   APP_URL?: string;
+}
+
+function readRuntimeEnvValue(key: keyof KilnieEnv): string | undefined {
+  const netlifyGlobal = (globalThis as any)?.Netlify;
+  const fromNetlify =
+    netlifyGlobal && netlifyGlobal.env && typeof netlifyGlobal.env.get === 'function'
+      ? netlifyGlobal.env.get(key)
+      : undefined;
+  if (typeof fromNetlify === 'string' && fromNetlify.length > 0) {
+    return fromNetlify;
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+    return process.env[key];
+  }
+  return undefined;
+}
+
+export function resolveRuntimeKilnieEnv(overrides?: Partial<KilnieEnv>): KilnieEnv {
+  return {
+    APP_URL: overrides?.APP_URL ?? readRuntimeEnvValue('APP_URL'),
+    SASPAY_API_KEY: overrides?.SASPAY_API_KEY ?? readRuntimeEnvValue('SASPAY_API_KEY'),
+    SASPAY_API_BASE_URL: overrides?.SASPAY_API_BASE_URL ?? readRuntimeEnvValue('SASPAY_API_BASE_URL'),
+    SASPAY_WEBHOOK_SECRET: overrides?.SASPAY_WEBHOOK_SECRET ?? readRuntimeEnvValue('SASPAY_WEBHOOK_SECRET'),
+    SASPAY_ENVIRONMENT: overrides?.SASPAY_ENVIRONMENT ?? readRuntimeEnvValue('SASPAY_ENVIRONMENT'),
+    PRINTFUL_API_KEY: overrides?.PRINTFUL_API_KEY ?? readRuntimeEnvValue('PRINTFUL_API_KEY'),
+    PRINTFUL_STORE_ID: overrides?.PRINTFUL_STORE_ID ?? readRuntimeEnvValue('PRINTFUL_STORE_ID'),
+    PRINTFUL_WEBHOOK_SECRET: overrides?.PRINTFUL_WEBHOOK_SECRET ?? readRuntimeEnvValue('PRINTFUL_WEBHOOK_SECRET'),
+    RESEND_API_KEY: overrides?.RESEND_API_KEY ?? readRuntimeEnvValue('RESEND_API_KEY'),
+    EMAIL_FROM: overrides?.EMAIL_FROM ?? readRuntimeEnvValue('EMAIL_FROM'),
+    ADMIN_PASSCODE: overrides?.ADMIN_PASSCODE ?? readRuntimeEnvValue('ADMIN_PASSCODE'),
+    ADMIN_SESSION_SECRET: overrides?.ADMIN_SESSION_SECRET ?? readRuntimeEnvValue('ADMIN_SESSION_SECRET'),
+    SUPABASE_URL: overrides?.SUPABASE_URL ?? readRuntimeEnvValue('SUPABASE_URL'),
+    SUPABASE_SERVICE_ROLE_KEY:
+      overrides?.SUPABASE_SERVICE_ROLE_KEY ?? readRuntimeEnvValue('SUPABASE_SERVICE_ROLE_KEY')
+  };
 }
 
 const COUNTRY_NAME_TO_ISO: Record<string, string> = {
@@ -97,12 +125,26 @@ function resolveCountryCode(country: string): string {
   return COUNTRY_NAME_TO_ISO[clean] || 'US';
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function isAllowedProductImageUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/src/assets/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json',
-      'Cache-Control': 'no-store'
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...(extraHeaders || {})
     }
   });
 }
@@ -121,7 +163,23 @@ function extractBearerToken(request: Request): string {
   return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 }
 
-async function requireAdminWorker(request: Request, env: Env): Promise<Response | null> {
+function normalizeApiPathname(rawPathname: string): string {
+  if (rawPathname === '/.netlify/functions/api' || rawPathname === '/.netlify/functions/api/') {
+    return '/api';
+  }
+  if (rawPathname.startsWith('/.netlify/functions/api/')) {
+    return '/api/' + rawPathname.slice('/.netlify/functions/api/'.length);
+  }
+  if (rawPathname === '/.netlify/functions/saspay-webhook' || rawPathname === '/.netlify/functions/saspay-webhook/') {
+    return '/api/webhooks/saspay';
+  }
+  if (rawPathname === '/.netlify/functions/printful-webhook' || rawPathname === '/.netlify/functions/printful-webhook/') {
+    return '/api/webhooks/printful';
+  }
+  return rawPathname;
+}
+
+async function requireAdminAuth(request: Request, env: KilnieEnv): Promise<Response | null> {
   const token = extractBearerToken(request);
   if (!token) {
     return jsonResponse({ error: 'Store owner authentication required.' }, 401);
@@ -133,7 +191,7 @@ async function requireAdminWorker(request: Request, env: Env): Promise<Response 
   return null;
 }
 
-async function getStoredAdminHashWorker(supabase: SupabaseClient | null): Promise<string | null> {
+async function getStoredAdminHash(supabase: SupabaseClient | null): Promise<string | null> {
   if (!supabase) return null;
   try {
     const { data, error } = await supabase
@@ -160,7 +218,7 @@ async function fetchOrderRecord(supabase: SupabaseClient, orderId: string): Prom
 
 async function fulfillPaidOrderWithPrintful(
   supabase: SupabaseClient,
-  env: Env,
+  env: KilnieEnv,
   orderId: string
 ): Promise<{ triggered: boolean; printfulOrderId?: string; error?: string }> {
   const order = await fetchOrderRecord(supabase, orderId);
@@ -237,7 +295,7 @@ async function fulfillPaidOrderWithPrintful(
   return { triggered: false, error: redactSecretTokens(pfResult.error || 'Printful order creation failed') };
 }
 
-async function recordPaymentAttemptWorker(
+async function recordPaymentAttempt(
   supabase: SupabaseClient,
   params: {
     orderDbId?: string;
@@ -282,7 +340,7 @@ async function recordPaymentAttemptWorker(
 
 async function verifyAndFinalizeSasPayOrder(
   supabase: SupabaseClient,
-  env: Env,
+  env: KilnieEnv,
   lookup: {
     orderId?: string | null;
     sessionId?: string | null;
@@ -381,7 +439,7 @@ async function verifyAndFinalizeSasPayOrder(
           .from('orders')
           .update({ payment_status: nextState, updated_at: new Date().toISOString() })
           .eq('order_id', order.orderId);
-        await recordPaymentAttemptWorker(supabase, {
+        await recordPaymentAttempt(supabase, {
           orderDbId: order.id,
           orderId: order.orderId,
           provider: 'saspay',
@@ -436,7 +494,6 @@ async function verifyAndFinalizeSasPayOrder(
 
   const verification = await verifySasPayPayment(resolvedPaymentId, env);
 
-  // Verify SasPay payment metadata/reference matches this exact order/session when provided
   const metaOrderId = verification.metadata?.order_id ? String(verification.metadata.order_id).trim() : null;
   const metaSessionId = verification.metadata?.session_id ? String(verification.metadata.session_id).trim() : null;
   const metaRef = verification.metadata?.payment_reference
@@ -497,7 +554,7 @@ async function verifyAndFinalizeSasPayOrder(
           .from('orders')
           .update({ payment_status: verification.status, updated_at: new Date().toISOString() })
           .eq('order_id', order.orderId);
-        await recordPaymentAttemptWorker(supabase, {
+        await recordPaymentAttempt(supabase, {
           orderDbId: order.id,
           orderId: order.orderId,
           provider: 'saspay',
@@ -515,7 +572,6 @@ async function verifyAndFinalizeSasPayOrder(
     return { verified: false, status: verification.status, order, session, error: verification.error };
   }
 
-  // Server-side amount & currency verification against tamper attempts
   const expectedCurrency = String(session?.chargeCurrency || 'USD').toUpperCase();
   const expectedAmount = Number(session?.chargeAmount ?? order?.totalUSD ?? 0);
   const tolerance = expectedCurrency === 'XOF' ? 5 : 0.05;
@@ -553,7 +609,7 @@ async function verifyAndFinalizeSasPayOrder(
       .update({ payment_status: 'paid', updated_at: new Date().toISOString() })
       .eq('order_id', order.orderId);
 
-    await recordPaymentAttemptWorker(supabase, {
+    await recordPaymentAttempt(supabase, {
       orderDbId: order.id,
       orderId: order.orderId,
       provider: 'saspay',
@@ -593,27 +649,326 @@ async function verifyAndFinalizeSasPayOrder(
         order: latestOrder
       },
       env
-    );
+    ).catch(() => {});
     return { verified: true, status: 'paid', order: latestOrder, session };
   }
 
   return { verified: true, status: 'paid', order, session };
 }
 
-async function handleApiRequest(request: Request, env: Env): Promise<Response> {
-  const url = new URL(request.url);
-  const pathname = url.pathname;
+const WEBHOOK_CORS_HEADERS: Record<string, string> = {
+  Allow: 'GET, HEAD, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+  'Access-Control-Allow-Headers':
+    'Content-Type, X-Webhook-Signature, X-Webhook-Timestamp, X-Webhook-Event, X-PF-Webhook-Signature, X-Printful-Signature'
+};
+
+export async function handleSasPayWebhookRequest(request: Request, env: KilnieEnv): Promise<Response> {
   const method = request.method.toUpperCase();
-  const { client: supabase } = getWorkerSupabaseClient(env);
+
+  if (method === 'OPTIONS') {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...WEBHOOK_CORS_HEADERS,
+        'Cache-Control': 'no-store'
+      }
+    });
+  }
+
+  if (method === 'GET' || method === 'HEAD') {
+    const cfg = getSasPayConfig(env);
+    const body =
+      method === 'HEAD'
+        ? null
+        : JSON.stringify({
+            ok: true,
+            service: 'kilnie-saspay-webhook',
+            status: 'ready',
+            environment: cfg.environment,
+            webhookConfigured: Boolean(cfg.webhookSecret)
+          });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ...WEBHOOK_CORS_HEADERS
+      }
+    });
+  }
+
+  if (method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405, WEBHOOK_CORS_HEADERS);
+  }
 
   try {
-    // --- Public Store Configuration & FX Rates ---
+    const rawBody = await request.text();
+    if (!rawBody) {
+      return jsonResponse({ error: 'Raw request body required for signature verification.' }, 400);
+    }
+
+    // Fail closed: SASPAY_WEBHOOK_SECRET must be set and HMAC signature + 5-min timestamp must verify
+    const sigCheck = await verifySasPayWebhookSignature(
+      {
+        rawBody,
+        signatureHeader: request.headers.get('x-webhook-signature'),
+        timestampHeader: request.headers.get('x-webhook-timestamp')
+      },
+      env
+    );
+
+    if (!sigCheck.valid) {
+      return jsonResponse({ error: sigCheck.reason || 'Invalid SasPay webhook signature.' }, 401);
+    }
+
+    let payload: any;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      return jsonResponse({ error: 'Invalid webhook JSON payload.' }, 400);
+    }
+
+    const eventType = String(request.headers.get('x-webhook-event') || payload?.event || '').trim();
+    const data = payload?.data || {};
+
+    if (eventType === 'webhook.test') {
+      return jsonResponse({ received: true, test: true });
+    }
+
+    const { client: supabase } = getServerlessSupabaseClient(env);
+    if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
+
+    const paymentId = data?.id ? String(data.id).trim() : '';
+    const reference = data?.reference ? String(data.reference).trim() : '';
+    const externalReference = data?.external_reference ? String(data.external_reference).trim() : '';
+    const saspaySessionId = data?.checkout_session ? String(data.checkout_session).trim() : '';
+    const metadata = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+
+    const dedupKey = paymentId && eventType ? `saspay:${eventType}:${paymentId}` : '';
+    if (dedupKey) {
+      const { data: existingEvent } = await supabase
+        .from('processed_webhooks')
+        .select('event_key')
+        .eq('event_key', dedupKey)
+        .maybeSingle();
+      if (existingEvent) {
+        return jsonResponse({ received: true, duplicate: true });
+      }
+    }
+
+    let finalizationResult: Awaited<ReturnType<typeof verifyAndFinalizeSasPayOrder>> | null = null;
+    if (
+      eventType === 'transaction.success' ||
+      eventType === 'transaction.failed' ||
+      eventType === 'transaction.cancelled' ||
+      eventType === 'transaction.created'
+    ) {
+      finalizationResult = await verifyAndFinalizeSasPayOrder(supabase, env, {
+        paymentId: paymentId || null,
+        saspaySessionId:
+          saspaySessionId || (metadata.saspay_session_id ? String(metadata.saspay_session_id) : null),
+        reference:
+          (metadata.payment_reference ? String(metadata.payment_reference) : null) ||
+          externalReference ||
+          reference ||
+          null,
+        orderId: metadata.order_id ? String(metadata.order_id) : null,
+        sessionId: metadata.session_id ? String(metadata.session_id) : null
+      });
+    }
+
+    const isTransientPending =
+      finalizationResult &&
+      finalizationResult.status === 'pending' &&
+      Boolean(finalizationResult.error);
+
+    if (dedupKey && !isTransientPending) {
+      await supabase.from('processed_webhooks').upsert(
+        {
+          event_key: dedupKey,
+          provider: 'saspay',
+          event_type: eventType,
+          payment_id: paymentId
+        },
+        { onConflict: 'event_key' }
+      );
+    }
+
+    return jsonResponse({ received: true });
+  } catch (err: any) {
+    return jsonResponse({ error: redactSecretTokens(err?.message || 'SasPay webhook error') }, 500);
+  }
+}
+
+export async function handlePrintfulWebhookRequest(request: Request, env: KilnieEnv): Promise<Response> {
+  const method = request.method.toUpperCase();
+
+  if (method === 'OPTIONS') {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...WEBHOOK_CORS_HEADERS,
+        'Cache-Control': 'no-store'
+      }
+    });
+  }
+
+  if (method === 'GET' || method === 'HEAD') {
+    const body =
+      method === 'HEAD'
+        ? null
+        : JSON.stringify({
+            ok: true,
+            service: 'kilnie-printful-webhook',
+            status: 'ready',
+            webhookConfigured: Boolean(env.PRINTFUL_WEBHOOK_SECRET)
+          });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ...WEBHOOK_CORS_HEADERS
+      }
+    });
+  }
+
+  if (method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405, WEBHOOK_CORS_HEADERS);
+  }
+
+  try {
+    const rawBody = await request.text();
+    const signature =
+      request.headers.get('x-pf-webhook-signature') || request.headers.get('x-printful-signature');
+    if (!(await verifyPrintfulWebhookSignature(rawBody, signature, env))) {
+      return jsonResponse({ error: 'Invalid Printful webhook signature.' }, 401);
+    }
+
+    const { client: supabase } = getServerlessSupabaseClient(env);
+    if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
+
+    let payload: any;
+    try {
+      payload = JSON.parse(rawBody || '{}');
+    } catch {
+      return jsonResponse({ error: 'Invalid Printful webhook JSON payload.' }, 400);
+    }
+
+    const eventType = String(payload?.type || '');
+    const pfOrder = payload?.data?.order || {};
+    const shipment = payload?.data?.shipment || {};
+
+    const externalId = pfOrder?.external_id ? String(pfOrder.external_id) : '';
+    const pfOrderId = pfOrder?.id ? String(pfOrder.id) : '';
+
+    let order: OrderRecord | null = externalId ? await fetchOrderRecord(supabase, externalId) : null;
+    if (!order && pfOrderId) {
+      const { data: ordRow } = await supabase
+        .from('orders')
+        .select('*, order_items(*)')
+        .eq('printful_order_id', pfOrderId)
+        .maybeSingle();
+      if (ordRow) order = mapOrderRow(ordRow);
+    }
+
+    if (!order) {
+      return jsonResponse({ received: true, ignored: true });
+    }
+
+    const trackingNumber = shipment?.tracking_number ? String(shipment.tracking_number) : order.trackingNumber;
+    const trackingUrl = shipment?.tracking_url ? String(shipment.tracking_url) : order.trackingUrl;
+    const nextFulfillment =
+      eventType === 'package_shipped' || pfOrder?.status === 'fulfilled'
+        ? 'fulfilled'
+        : eventType === 'order_canceled' || pfOrder?.status === 'canceled'
+        ? 'cancelled'
+        : 'processing';
+
+    const pfDedupKey = `printful:${eventType}:${pfOrderId || order.orderId}:${trackingNumber || nextFulfillment}`;
+    const { error: pfDedupErr } = await supabase.from('processed_webhooks').insert({
+      event_key: pfDedupKey,
+      provider: 'printful',
+      event_type: eventType,
+      payment_id: pfOrderId || order.orderId
+    });
+    if (pfDedupErr && pfDedupErr.code === '23505') {
+      return jsonResponse({ received: true, duplicate: true });
+    }
+
+    await supabase
+      .from('orders')
+      .update({
+        fulfillment_status: nextFulfillment,
+        printful_order_id: pfOrderId || order.printfulOrderId,
+        tracking_number: trackingNumber,
+        tracking_url: trackingUrl,
+        updated_at: new Date().toISOString()
+      })
+      .eq('order_id', order.orderId);
+
+    const updated = await fetchOrderRecord(supabase, order.orderId);
+    if (updated && eventType === 'package_shipped') {
+      await sendTransactionalEmail(
+        {
+          to: updated.customerEmail,
+          type: 'shipping_confirmation',
+          language: updated.language,
+          order: updated
+        },
+        env
+      ).catch(() => {});
+    }
+
+    return jsonResponse({ received: true });
+  } catch (err: any) {
+    return jsonResponse({ error: redactSecretTokens(err?.message || 'Printful webhook error') }, 500);
+  }
+}
+
+export async function handleApiRequest(request: Request, env: KilnieEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const pathname = normalizeApiPathname(url.pathname);
+  const method = request.method.toUpperCase();
+
+  // Delegate webhook paths if invoked via catch-all /api/* redirect
+  if (pathname === '/api/webhooks/saspay') {
+    return handleSasPayWebhookRequest(request, env);
+  }
+  if (pathname === '/api/webhooks/printful') {
+    return handlePrintfulWebhookRequest(request, env);
+  }
+
+  const { client: supabase, configured: supabaseConfigured } = getServerlessSupabaseClient(env);
+
+  try {
+    // --- Health & Public Store Configuration ---
+    if ((pathname === '/api/health' || pathname === '/api') && (method === 'GET' || method === 'HEAD')) {
+      const caps = getSasPayCapabilities(env);
+      const payload = {
+        ok: true,
+        runtime: 'netlify-functions',
+        service: 'kilnie-api',
+        supabaseConfigured,
+        printfulConfigured: isPrintfulConfigured(env),
+        saspayConfigured: caps.configured,
+        saspayWebhookConfigured: caps.webhookConfigured,
+        emailConfigured: isEmailConfigured(env)
+      };
+      return method === 'HEAD'
+        ? new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store' } })
+        : jsonResponse(payload);
+    }
+
     if (pathname === '/api/exchange-rates' && method === 'GET') {
       return jsonResponse(await getExchangeRates());
     }
 
     if (pathname === '/api/settings' && method === 'GET') {
-      return jsonResponse(await getWorkerStoreSettings(supabase));
+      return jsonResponse(await getServerlessStoreSettings(supabase));
     }
 
     if (pathname === '/api/payments/capabilities' && method === 'GET') {
@@ -622,8 +977,8 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
     // --- Private Store Management Auth Routes ---
     if (pathname === '/api/admin/auth/status' && method === 'GET') {
-      const envConfigured = Boolean(getEnvAdminPasscode(env));
-      const storedHash = await getStoredAdminHashWorker(supabase);
+      const envConfigured = Boolean(getEnvAdminPasscodeWeb(env));
+      const storedHash = await getStoredAdminHash(supabase);
       const needsSetup = !envConfigured && !storedHash;
       const token = extractBearerToken(request);
       const authenticated = token ? await verifyAdminTokenWeb(token, env) : false;
@@ -631,14 +986,14 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
     }
 
     if (pathname === '/api/admin/auth/setup' && method === 'POST') {
-      const envConfigured = Boolean(getEnvAdminPasscode(env));
-      const existingHash = await getStoredAdminHashWorker(supabase);
+      const envConfigured = Boolean(getEnvAdminPasscodeWeb(env));
+      const existingHash = await getStoredAdminHash(supabase);
       if (envConfigured || existingHash) {
         return jsonResponse({ error: 'Store management credentials are already configured.' }, 409);
       }
       if (!supabase) {
         return jsonResponse(
-          { error: 'Set ADMIN_PASSCODE or configure Supabase secrets on the Worker before running setup.' },
+          { error: 'Set ADMIN_PASSCODE or configure Supabase secrets in Netlify environment variables before running setup.' },
           503
         );
       }
@@ -659,7 +1014,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         { onConflict: 'id' }
       );
       if (saveErr) {
-        return jsonResponse({ error: `Failed to store admin credentials: ${saveErr.message}` }, 500);
+        return jsonResponse({ error: redactSecretTokens(`Failed to store admin credentials: ${saveErr.message}`) }, 500);
       }
 
       const token = await signAdminTokenWeb(env);
@@ -676,12 +1031,12 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         return jsonResponse({ error: 'Passcode is required.' }, 400);
       }
 
-      const envConfigured = Boolean(getEnvAdminPasscode(env));
+      const envConfigured = Boolean(getEnvAdminPasscodeWeb(env));
       let valid = false;
       if (envConfigured) {
-        valid = verifyEnvPasscode(password, env);
+        valid = verifyEnvPasscodeWeb(password, env);
       } else {
-        const storedHash = await getStoredAdminHashWorker(supabase);
+        const storedHash = await getStoredAdminHash(supabase);
         if (!storedHash) {
           return jsonResponse({ error: 'No admin passcode configured yet. Complete initial setup first.' }, 400);
         }
@@ -694,14 +1049,14 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
       const token = await signAdminTokenWeb(env);
       if (!token) {
-        return jsonResponse({ error: 'Configure ADMIN_PASSCODE or ADMIN_SESSION_SECRET in Worker secrets.' }, 503);
+        return jsonResponse({ error: 'Configure ADMIN_PASSCODE or ADMIN_SESSION_SECRET in Netlify environment variables.' }, 503);
       }
       return jsonResponse({ success: true, token });
     }
 
     // --- Public Storefront Catalog Routes (Published only, no production costs) ---
     if (pathname === '/api/products' && method === 'GET') {
-      let result = await getAllWorkerProducts(supabase, false, true);
+      let result = await getAllServerlessProducts(supabase, false, true);
       const category = url.searchParams.get('category');
       const collection = url.searchParams.get('collection');
       const search = url.searchParams.get('search');
@@ -746,19 +1101,19 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
     if (pathname.startsWith('/api/products/') && method === 'GET') {
       const id = decodeURIComponent(pathname.slice('/api/products/'.length)).trim();
-      const prod = await getWorkerProductById(supabase, id, false, true);
+      const prod = await getServerlessProductById(supabase, id, false, true);
       if (!prod) return jsonResponse({ error: 'Product not found' }, 404);
       return jsonResponse(prod);
     }
 
     if (pathname === '/api/categories' && method === 'GET') {
-      const published = await getAllWorkerProducts(supabase, false, true);
+      const published = await getAllServerlessProducts(supabase, false, true);
       const dynamicCategories = Array.from(new Set(published.map(p => p.category).filter(Boolean)));
       return jsonResponse(['All', ...dynamicCategories]);
     }
 
     if (pathname === '/api/collections' && method === 'GET') {
-      const published = await getAllWorkerProducts(supabase, false, true);
+      const published = await getAllServerlessProducts(supabase, false, true);
       const map = new Map<string, { name: string; count: number; image: string | null }>();
       for (const p of published) {
         const colName = p.collection || 'Signature';
@@ -775,12 +1130,12 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
     // --- Protected Store Owner Management & Printful Sync Routes ---
     if (pathname === '/api/admin/status' && method === 'GET') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
 
       const [printful, supaStatus, saspayConn, fxSnapshot] = await Promise.all([
         testPrintfulConnection(env),
-        testWorkerSupabaseConnection(env),
+        testServerlessSupabaseConnection(env),
         testSasPayConnection(env),
         getExchangeRates()
       ]);
@@ -800,7 +1155,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
     }
 
     if (pathname === '/api/admin/saspay/verify-connection' && method === 'POST') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       const connection = await testSasPayConnection(env);
       return jsonResponse({
@@ -810,13 +1165,67 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
     }
 
     if (pathname === '/api/admin/products' && method === 'GET') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
-      return jsonResponse(await getAllWorkerProducts(supabase, true, false));
+      return jsonResponse(await getAllServerlessProducts(supabase, true, false));
+    }
+
+    if (pathname === '/api/admin/customers' && method === 'GET') {
+      const denied = await requireAdminAuth(request, env);
+      if (denied) return denied;
+      if (!supabase) return jsonResponse([]);
+
+      const [profilesRes, ordersRes] = await Promise.all([
+        supabase
+          .from('profiles')
+          .select('id, first_name, last_name, email, country, currency, language, newsletter_subscribed, deletion_requested_at, created_at')
+          .order('created_at', { ascending: false })
+          .limit(200),
+        supabase
+          .from('orders')
+          .select('customer_email, total_usd, payment_status')
+      ]);
+
+      if (profilesRes.error) {
+        return jsonResponse({ error: redactSecretTokens(profilesRes.error.message) }, 500);
+      }
+
+      const orderStats = new Map<string, { count: number; totalSpentUSD: number }>();
+      for (const o of ordersRes.data || []) {
+        const em = String(o.customer_email || '').toLowerCase();
+        if (!em) continue;
+        const curr = orderStats.get(em) || { count: 0, totalSpentUSD: 0 };
+        curr.count += 1;
+        if (o.payment_status === 'paid') {
+          curr.totalSpentUSD += Number(o.total_usd || 0);
+        }
+        orderStats.set(em, curr);
+      }
+
+      const customers = (profilesRes.data || []).map((p: any) => {
+        const em = String(p.email || '').toLowerCase();
+        const stats = orderStats.get(em) || { count: 0, totalSpentUSD: 0 };
+        return {
+          id: p.id,
+          firstName: p.first_name || '',
+          lastName: p.last_name || '',
+          email: p.email,
+          country: p.country || '',
+          currency: p.currency || 'USD',
+          language: p.language || 'en',
+          newsletterSubscribed: Boolean(p.newsletter_subscribed),
+          deletionRequestedAt: p.deletion_requested_at || null,
+          createdAt: p.created_at,
+          orderCount: stats.count,
+          totalSpentUSD: Number(stats.totalSpentUSD.toFixed(2))
+        };
+      });
+
+      return jsonResponse(customers);
     }
 
     if (pathname === '/api/admin/printful/products' && method === 'GET') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       if (!isPrintfulConfigured(env)) {
         return jsonResponse({ error: 'PRINTFUL_API_KEY is not configured.' }, 400);
@@ -826,7 +1235,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
     }
 
     if (pathname.startsWith('/api/admin/products/') && method === 'PUT') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       if (!supabase) return jsonResponse({ error: 'Supabase configuration required.' }, 503);
 
@@ -838,6 +1247,14 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       }
       if (body.isPublished === true && typeof body.price === 'number' && body.price <= 0) {
         return jsonResponse({ error: 'Set a retail price greater than $0.00 before publishing.' }, 400);
+      }
+
+      if (Array.isArray(body.images)) {
+        for (const rawUrl of body.images) {
+          if (!isAllowedProductImageUrl(String(rawUrl))) {
+            return jsonResponse({ error: 'Product image URLs must use https://, http://, or /src/assets/ paths.' }, 400);
+          }
+        }
       }
 
       const dbUpdates: Record<string, any> = { updated_at: new Date().toISOString() };
@@ -857,12 +1274,12 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
       const { error: updErr } = await supabase.from('products').update(dbUpdates).eq('id', id);
       if (updErr) {
-        return jsonResponse({ error: `Failed to update product: ${updErr.message}` }, 500);
+        return jsonResponse({ error: redactSecretTokens(`Failed to update product: ${updErr.message}`) }, 500);
       }
 
       if (Array.isArray(body.images)) {
         const cleanUrls: string[] = Array.from(
-          new Set(body.images.map((u: unknown) => String(u).trim()).filter(Boolean))
+          new Set(body.images.map((u: unknown) => String(u).trim()).filter(isAllowedProductImageUrl))
         );
         await supabase.from('product_images').delete().eq('product_id', id);
         if (cleanUrls.length > 0) {
@@ -890,13 +1307,13 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         }
       }
 
-      const updated = await getWorkerProductById(supabase, id, true, false);
+      const updated = await getServerlessProductById(supabase, id, true, false);
       if (!updated) return jsonResponse({ error: 'Product not found' }, 404);
       return jsonResponse({ success: true, product: updated });
     }
 
     if (pathname === '/api/printful/sync' && method === 'POST') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       if (!isPrintfulConfigured(env)) {
         return jsonResponse({ error: 'PRINTFUL_API_KEY environment variable is not configured.' }, 400);
@@ -906,7 +1323,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       }
 
       const syncedInputs = await fetchPrintfulSyncProducts(env);
-      const { syncedCount, products } = await upsertWorkerSyncedProducts(supabase, syncedInputs);
+      const { syncedCount, products } = await upsertServerlessSyncedProducts(supabase, syncedInputs);
 
       return jsonResponse({
         success: true,
@@ -921,7 +1338,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
     }
 
     if (pathname === '/api/admin/orders' && method === 'GET') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       if (!supabase) return jsonResponse([]);
 
@@ -930,7 +1347,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         .select('*, order_items(*)')
         .order('created_at', { ascending: false })
         .limit(100);
-      if (error) return jsonResponse({ error: `Failed to fetch orders: ${error.message}` }, 500);
+      if (error) return jsonResponse({ error: redactSecretTokens(`Failed to fetch orders: ${error.message}`) }, 500);
       return jsonResponse((data || []).map(mapOrderRow));
     }
 
@@ -939,7 +1356,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       pathname.endsWith('/sync-fulfillment') &&
       method === 'POST'
     ) {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
 
@@ -962,7 +1379,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
 
       const pfStatus = await fetchPrintfulOrderStatus(order.printfulOrderId, env);
       if (!pfStatus.ok) {
-        return jsonResponse({ error: pfStatus.error || 'Failed to query Printful order status' }, 502);
+        return jsonResponse({ error: redactSecretTokens(pfStatus.error || 'Failed to query Printful order status') }, 502);
       }
 
       const nextFulfillment =
@@ -993,18 +1410,18 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
             order: updated
           },
           env
-        );
+        ).catch(() => {});
       }
 
       return jsonResponse({ success: true, order: updated });
     }
 
     if (pathname === '/api/admin/settings' && method === 'PUT') {
-      const denied = await requireAdminWorker(request, env);
+      const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
       if (!supabase) return jsonResponse({ error: 'Supabase configuration required.' }, 503);
 
-      const current = await getWorkerStoreSettings(supabase);
+      const current = await getServerlessStoreSettings(supabase);
       const body: any = await request.json().catch(() => ({}));
       const next = {
         storeName: typeof body.storeName === 'string' ? body.storeName.trim() : current.storeName,
@@ -1032,9 +1449,9 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         { onConflict: 'id' }
       );
       if (error) {
-        return jsonResponse({ error: `Failed to save store settings: ${error.message}` }, 500);
+        return jsonResponse({ error: redactSecretTokens(`Failed to save store settings: ${error.message}`) }, 500);
       }
-      return jsonResponse({ success: true, settings: await getWorkerStoreSettings(supabase) });
+      return jsonResponse({ success: true, settings: await getServerlessStoreSettings(supabase) });
     }
 
     // --- Trusted Server-Side Shipping, Cart & Checkout Routes ---
@@ -1048,7 +1465,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         return jsonResponse({ available: false, reason: 'PRINTFUL_API_KEY not configured' });
       }
 
-      const published = await getAllWorkerProducts(supabase, false, true);
+      const published = await getAllServerlessProducts(supabase, false, true);
       const shippingItems: { variant_id: number; quantity: number }[] = [];
 
       if (Array.isArray(items)) {
@@ -1088,10 +1505,11 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         ? body.currency
         : 'USD';
 
-      const [published, fxSnapshot, settings] = await Promise.all([
-        getAllWorkerProducts(supabase, false, true),
+      const [published, fxSnapshot, settings, discountRatio] = await Promise.all([
+        getAllServerlessProducts(supabase, false, true),
         getExchangeRates(),
-        getWorkerStoreSettings(supabase)
+        getServerlessStoreSettings(supabase),
+        resolveServerlessDiscountPercent(supabase, body.discountCode)
       ]);
 
       let subtotalUSD = 0;
@@ -1108,10 +1526,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         shippingItems.push({ variant_id: variant.printfulVariantId, quantity: qty });
       }
 
-      const cleanCode = typeof body.discountCode === 'string' ? body.discountCode.trim().toUpperCase() : '';
-      let discountUSD = 0;
-      if (cleanCode === 'KILNIE10') discountUSD = subtotalUSD * 0.1;
-      else if (cleanCode === 'WELCOME20') discountUSD = subtotalUSD * 0.2;
+      const discountUSD = subtotalUSD * discountRatio;
 
       let shippingUSD = 0;
       let shippingEstimated = false;
@@ -1221,10 +1636,11 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         );
       }
 
-      const [published, fxSnapshot, settings] = await Promise.all([
-        getAllWorkerProducts(supabase, false, true),
+      const [published, fxSnapshot, settings, discountRatio] = await Promise.all([
+        getAllServerlessProducts(supabase, false, true),
         getExchangeRates(),
-        getWorkerStoreSettings(supabase)
+        getServerlessStoreSettings(supabase),
+        resolveServerlessDiscountPercent(supabase, discountCode)
       ]);
 
       let subtotalUSD = 0;
@@ -1265,10 +1681,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         shippingItems.push({ variant_id: variant.printfulVariantId, quantity: qty });
       }
 
-      const cleanCode = typeof discountCode === 'string' ? discountCode.trim().toUpperCase() : '';
-      let discountUSD = 0;
-      if (cleanCode === 'KILNIE10') discountUSD = subtotalUSD * 0.1;
-      else if (cleanCode === 'WELCOME20') discountUSD = subtotalUSD * 0.2;
+      const discountUSD = subtotalUSD * discountRatio;
 
       let shippingUSD = 0;
       const threshold = settings.freeShippingThresholdUSD ?? 75;
@@ -1340,7 +1753,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         .single();
 
       if (orderErr || !insertedOrder) {
-        return jsonResponse({ error: orderErr?.message || 'Failed to create order record.' }, 500);
+        return jsonResponse({ error: redactSecretTokens(orderErr?.message || 'Failed to create order record.') }, 500);
       }
 
       if (orderItems.length > 0) {
@@ -1385,7 +1798,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       const returnUrl = `${origin}/checkout/success?orderId=${encodeURIComponent(orderId)}&sessionId=${encodeURIComponent(sessionId)}&reference=${encodeURIComponent(paymentReference)}`;
       const saspayRes = await createSasPayCheckoutSession(
         {
-          amount: chargeAmount.toFixed(2),
+          amount: formatSasPayAmount(chargeAmount, chargeCurrency),
           currency: chargeCurrency,
           description: `KILNIE Order ${orderId} (${paymentReference})`,
           country: resolveCountryCode(shippingAddress.country),
@@ -1409,7 +1822,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       if (!saspayRes.ok || !saspayRes.checkoutUrl || !saspayRes.saspaySessionId) {
         await supabase.from('checkout_sessions').update({ status: 'failed' }).eq('session_id', sessionId);
         await supabase.from('orders').update({ payment_status: 'failed' }).eq('order_id', orderId);
-        await recordPaymentAttemptWorker(supabase, {
+        await recordPaymentAttempt(supabase, {
           orderDbId: insertedOrder.id,
           orderId,
           provider: 'saspay',
@@ -1420,7 +1833,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
           rawPayload: saspayRes.raw || { error: saspayRes.error }
         });
         return jsonResponse(
-          { success: false, error: saspayRes.error || 'Failed to initialize SasPay hosted checkout.' },
+          { success: false, error: redactSecretTokens(saspayRes.error || 'Failed to initialize SasPay hosted checkout.') },
           502
         );
       }
@@ -1430,7 +1843,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         .update({ saspay_session_id: saspayRes.saspaySessionId, updated_at: new Date().toISOString() })
         .eq('session_id', sessionId);
 
-      await recordPaymentAttemptWorker(supabase, {
+      await recordPaymentAttempt(supabase, {
         orderDbId: insertedOrder.id,
         orderId,
         provider: 'saspay',
@@ -1441,6 +1854,20 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         status: 'pending',
         rawPayload: saspayRes.raw
       });
+
+      const createdOrderRecord = await fetchOrderRecord(supabase, orderId);
+      if (createdOrderRecord) {
+        await sendTransactionalEmail(
+          {
+            to: emailClean,
+            type: 'order_confirmation',
+            language: language === 'fr' ? 'fr' : 'en',
+            firstName: String(shippingAddress.fullName || '').split(' ')[0] || undefined,
+            order: createdOrderRecord
+          },
+          env
+        ).catch(() => {});
+      }
 
       return jsonResponse({
         success: true,
@@ -1561,188 +1988,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       });
     }
 
-    // --- Webhooks ---
-    if (pathname === '/api/webhooks/saspay' && method === 'POST') {
-      const rawBody = await request.text();
-      if (!rawBody) {
-        return jsonResponse({ error: 'Raw request body required for signature verification.' }, 400);
-      }
-
-      const sigCheck = await verifySasPayWebhookSignature(
-        {
-          rawBody,
-          signatureHeader: request.headers.get('x-webhook-signature'),
-          timestampHeader: request.headers.get('x-webhook-timestamp')
-        },
-        env
-      );
-
-      if (!sigCheck.valid) {
-        return jsonResponse({ error: sigCheck.reason || 'Invalid SasPay webhook signature.' }, 401);
-      }
-
-      let payload: any;
-      try {
-        payload = JSON.parse(rawBody);
-      } catch {
-        return jsonResponse({ error: 'Invalid webhook JSON payload.' }, 400);
-      }
-
-      const eventType = String(request.headers.get('x-webhook-event') || payload?.event || '').trim();
-      const data = payload?.data || {};
-
-      if (eventType === 'webhook.test') {
-        return jsonResponse({ received: true, test: true });
-      }
-
-      if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
-
-      const paymentId = data?.id ? String(data.id).trim() : '';
-      const reference = data?.reference ? String(data.reference).trim() : '';
-      const externalReference = data?.external_reference ? String(data.external_reference).trim() : '';
-      const saspaySessionId = data?.checkout_session ? String(data.checkout_session).trim() : '';
-      const metadata = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
-
-      const dedupKey = paymentId && eventType ? `saspay:${eventType}:${paymentId}` : '';
-      if (dedupKey) {
-        const { data: existingEvent } = await supabase
-          .from('processed_webhooks')
-          .select('event_key')
-          .eq('event_key', dedupKey)
-          .maybeSingle();
-        if (existingEvent) {
-          return jsonResponse({ received: true, duplicate: true });
-        }
-      }
-
-      let finalizationResult: Awaited<ReturnType<typeof verifyAndFinalizeSasPayOrder>> | null = null;
-      if (
-        eventType === 'transaction.success' ||
-        eventType === 'transaction.failed' ||
-        eventType === 'transaction.cancelled' ||
-        eventType === 'transaction.created'
-      ) {
-        finalizationResult = await verifyAndFinalizeSasPayOrder(supabase, env, {
-          paymentId: paymentId || null,
-          saspaySessionId:
-            saspaySessionId || (metadata.saspay_session_id ? String(metadata.saspay_session_id) : null),
-          reference:
-            (metadata.payment_reference ? String(metadata.payment_reference) : null) ||
-            externalReference ||
-            reference ||
-            null,
-          orderId: metadata.order_id ? String(metadata.order_id) : null,
-          sessionId: metadata.session_id ? String(metadata.session_id) : null
-        });
-      }
-
-      // Only record deduplication after non-transient verification outcome so transient network errors can retry
-      const isTransientPending =
-        finalizationResult &&
-        finalizationResult.status === 'pending' &&
-        Boolean(finalizationResult.error);
-
-      if (dedupKey && !isTransientPending) {
-        await supabase.from('processed_webhooks').upsert(
-          {
-            event_key: dedupKey,
-            provider: 'saspay',
-            event_type: eventType,
-            payment_id: paymentId
-          },
-          { onConflict: 'event_key' }
-        );
-      }
-
-      return jsonResponse({ received: true });
-    }
-
-    if (pathname === '/api/webhooks/printful' && method === 'POST') {
-      const rawBody = await request.text();
-      const signature =
-        request.headers.get('x-pf-webhook-signature') || request.headers.get('x-printful-signature');
-      if (!(await verifyPrintfulWebhookSignature(rawBody, signature, env))) {
-        return jsonResponse({ error: 'Invalid Printful webhook signature.' }, 401);
-      }
-
-      if (!supabase) return jsonResponse({ error: 'Database unavailable' }, 503);
-
-      let payload: any;
-      try {
-        payload = JSON.parse(rawBody || '{}');
-      } catch {
-        return jsonResponse({ error: 'Invalid Printful webhook JSON payload.' }, 400);
-      }
-
-      const eventType = String(payload?.type || '');
-      const pfOrder = payload?.data?.order || {};
-      const shipment = payload?.data?.shipment || {};
-
-      const externalId = pfOrder?.external_id ? String(pfOrder.external_id) : '';
-      const pfOrderId = pfOrder?.id ? String(pfOrder.id) : '';
-
-      let order: OrderRecord | null = externalId ? await fetchOrderRecord(supabase, externalId) : null;
-      if (!order && pfOrderId) {
-        const { data: ordRow } = await supabase
-          .from('orders')
-          .select('*, order_items(*)')
-          .eq('printful_order_id', pfOrderId)
-          .maybeSingle();
-        if (ordRow) order = mapOrderRow(ordRow);
-      }
-
-      if (!order) {
-        return jsonResponse({ received: true, ignored: true });
-      }
-
-      const trackingNumber = shipment?.tracking_number ? String(shipment.tracking_number) : order.trackingNumber;
-      const trackingUrl = shipment?.tracking_url ? String(shipment.tracking_url) : order.trackingUrl;
-      const nextFulfillment =
-        eventType === 'package_shipped' || pfOrder?.status === 'fulfilled'
-          ? 'fulfilled'
-          : eventType === 'order_canceled' || pfOrder?.status === 'canceled'
-          ? 'cancelled'
-          : 'processing';
-
-      const pfDedupKey = `printful:${eventType}:${pfOrderId || order.orderId}:${trackingNumber || nextFulfillment}`;
-      const { error: pfDedupErr } = await supabase.from('processed_webhooks').insert({
-        event_key: pfDedupKey,
-        provider: 'printful',
-        event_type: eventType,
-        payment_id: pfOrderId || order.orderId
-      });
-      if (pfDedupErr && pfDedupErr.code === '23505') {
-        return jsonResponse({ received: true, duplicate: true });
-      }
-
-      await supabase
-        .from('orders')
-        .update({
-          fulfillment_status: nextFulfillment,
-          printful_order_id: pfOrderId || order.printfulOrderId,
-          tracking_number: trackingNumber,
-          tracking_url: trackingUrl,
-          updated_at: new Date().toISOString()
-        })
-        .eq('order_id', order.orderId);
-
-      const updated = await fetchOrderRecord(supabase, order.orderId);
-      if (updated && eventType === 'package_shipped') {
-        await sendTransactionalEmail(
-          {
-            to: updated.customerEmail,
-            type: 'shipping_confirmation',
-            language: updated.language,
-            order: updated
-          },
-          env
-        );
-      }
-
-      return jsonResponse({ received: true });
-    }
-
-    // --- Customer Order Retrieval, Tracking & Privacy ---
+    // --- Customer Order Retrieval, Tracking, Welcome Email & Privacy ---
     if (pathname === '/api/orders/track' && method === 'GET') {
       if (!supabase) return jsonResponse({ error: 'Order tracking unavailable' }, 503);
       const orderId = String(url.searchParams.get('orderId') || '').trim();
@@ -1801,9 +2047,39 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
         .order('created_at', { ascending: false });
 
       if (ordErr) {
-        return jsonResponse({ error: `Failed to load your orders: ${ordErr.message}` }, 500);
+        return jsonResponse({ error: redactSecretTokens(`Failed to load your orders: ${ordErr.message}`) }, 500);
       }
       return jsonResponse({ orders: (orderRows || []).map(mapOrderRow) });
+    }
+
+    if (pathname === '/api/customer/welcome-email' && method === 'POST') {
+      if (!supabase) return jsonResponse({ error: 'Authentication required.' }, 401);
+      const token = extractBearerToken(request);
+      if (!token) return jsonResponse({ error: 'Authentication required.' }, 401);
+
+      const { data, error } = await supabase.auth.getUser(token);
+      if (error || !data?.user?.email) {
+        return jsonResponse({ error: 'Authentication required.' }, 401);
+      }
+
+      const body: any = await request.json().catch(() => ({}));
+      const firstName =
+        typeof body?.firstName === 'string' && body.firstName.trim()
+          ? body.firstName.trim()
+          : data.user.user_metadata?.first_name || '';
+      const language = body?.language === 'fr' ? 'fr' : 'en';
+
+      const emailRes = await sendTransactionalEmail(
+        {
+          to: data.user.email.toLowerCase(),
+          type: 'registration',
+          language,
+          firstName
+        },
+        env
+      );
+
+      return jsonResponse({ sent: emailRes.sent, reason: emailRes.reason });
     }
 
     if (pathname === '/api/customer/delete-request' && method === 'POST') {
@@ -1852,7 +2128,7 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
       if (supabase) {
         const { error } = await supabase.from('contact_messages').insert({ name, email, message });
         if (error) {
-          return jsonResponse({ error: `Failed to store contact message: ${error.message}` }, 500);
+          return jsonResponse({ error: redactSecretTokens(`Failed to store contact message: ${error.message}`) }, 500);
         }
       }
       return jsonResponse({ success: true, message: 'Your inquiry has been saved.' });
@@ -1863,13 +2139,3 @@ async function handleApiRequest(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ error: redactSecretTokens(err?.message || 'Internal server error') }, 500);
   }
 }
-
-export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname.startsWith('/api/') || url.pathname === '/api') {
-      return handleApiRequest(request, env);
-    }
-    return env.ASSETS.fetch(request);
-  }
-};
