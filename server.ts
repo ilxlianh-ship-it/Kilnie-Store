@@ -1,7 +1,8 @@
+import 'dotenv/config';
 import express from 'express';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import {
   getEnvAdminPasscode,
   hashPassword,
@@ -27,11 +28,20 @@ import {
   updateAdminProductInDb,
   createOrderInDb,
   getOrderByOrderId,
+  getOrderByIdempotencyKey,
   getOrderByPrintfulOrderId,
   listOrdersForAdmin,
   listOrdersByCustomerEmail,
   updateOrderStatusInDb,
+  createCheckoutSessionInDb,
+  getCheckoutSessionById,
+  getCheckoutSessionByOrderId,
+  getCheckoutSessionByReference,
+  getCheckoutSessionBySasPaySessionId,
+  getCheckoutSessionBySasPayPaymentId,
+  updateCheckoutSessionInDb,
   recordPaymentAttempt,
+  claimWebhookEventOnce,
   addNewsletterSubscriber,
   saveContactMessage,
   markCustomerDeletionRequested
@@ -48,13 +58,14 @@ import {
 import { getExchangeRates, SupportedCurrency } from './src/server/fxRates';
 import {
   isSasPayConfigured,
-  initializeSasPayPayment,
+  getSasPayCapabilities,
+  testSasPayConnection,
+  createSasPayCheckoutSession,
+  getSasPayCheckoutSessionStatus,
   verifySasPayPayment,
   verifySasPayWebhookSignature
 } from './src/server/saspay';
 import { isEmailConfigured, sendTransactionalEmail } from './src/server/emails';
-
-dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,6 +76,7 @@ app.use(express.json({
     req.rawBody = buf.toString('utf8');
   }
 }));
+app.use(express.urlencoded({ extended: true }));
 
 const PORT = process.env.PORT || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -170,6 +182,10 @@ app.get('/api/settings', async (_req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to load store settings' });
   }
+});
+
+app.get('/api/payments/capabilities', (_req, res) => {
+  res.json(getSasPayCapabilities());
 });
 
 // --- Private Store Management Auth Routes ---
@@ -341,22 +357,39 @@ app.get('/api/collections', async (_req, res) => {
 
 app.get('/api/admin/status', requireAdmin, async (_req, res) => {
   try {
-    const [printful, supabase, fxSnapshot] = await Promise.all([
+    const [printful, supabase, saspayConn, fxSnapshot] = await Promise.all([
       testPrintfulConnection(),
       testSupabaseConnection(),
+      testSasPayConnection(),
       getExchangeRates()
     ]);
 
     res.json({
       printful,
       supabase,
-      sasPayConfigured: isSasPayConfigured(),
+      saspay: {
+        ...getSasPayCapabilities(),
+        connected: saspayConn.connected,
+        error: saspayConn.error
+      },
       emailConfigured: isEmailConfigured(),
       fxSource: fxSnapshot.source,
       fxUpdatedAt: fxSnapshot.updatedAt
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to retrieve integration status' });
+  }
+});
+
+app.post('/api/admin/saspay/verify-connection', requireAdmin, async (_req, res) => {
+  try {
+    const connection = await testSasPayConnection();
+    res.json({
+      ...connection,
+      capabilities: getSasPayCapabilities()
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'SasPay connection check failed' });
   }
 });
 
@@ -656,6 +689,290 @@ app.post('/api/cart/calculate', async (req, res) => {
   }
 });
 
+const inFlightFinalizations = new Map<
+  string,
+  Promise<{
+    verified: boolean;
+    status: 'paid' | 'pending' | 'failed' | 'cancelled';
+    order?: any;
+    session?: any;
+    error?: string;
+  }>
+>();
+
+async function finalizeSasPayOrderPayment(params: {
+  orderId?: string | null;
+  sessionId?: string | null;
+  reference?: string | null;
+  paymentId?: string | null;
+  saspaySessionId?: string | null;
+}): Promise<{
+  verified: boolean;
+  status: 'paid' | 'pending' | 'failed' | 'cancelled';
+  order?: any;
+  session?: any;
+  error?: string;
+}> {
+  let session = params.sessionId ? await getCheckoutSessionById(params.sessionId) : null;
+  if (!session && params.reference) {
+    session = await getCheckoutSessionByReference(params.reference);
+  }
+  if (!session && params.orderId) {
+    session = await getCheckoutSessionByOrderId(params.orderId);
+  }
+  if (!session && params.saspaySessionId) {
+    session = await getCheckoutSessionBySasPaySessionId(params.saspaySessionId);
+  }
+  if (!session && params.paymentId) {
+    session = await getCheckoutSessionBySasPayPaymentId(params.paymentId);
+  }
+
+  const orderIdToLookup = session?.createdOrderId || params.orderId || null;
+  let order = orderIdToLookup ? await getOrderByOrderId(orderIdToLookup) : null;
+
+  if (!session && !order) {
+    return { verified: false, status: 'failed', error: 'Checkout session or order not found.' };
+  }
+
+  const lockKey = session?.sessionId || order?.orderId || params.paymentId || 'unknown';
+  const existingFlight = inFlightFinalizations.get(lockKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const promise: Promise<{
+    verified: boolean;
+    status: 'paid' | 'pending' | 'failed' | 'cancelled';
+    order?: any;
+    session?: any;
+    error?: string;
+  }> = (async () => {
+    try {
+      // Idempotency: if order is already paid, never duplicate Printful or email dispatch
+      if (order && order.paymentStatus === 'paid') {
+        if (!order.printfulOrderId && order.fulfillmentStatus === 'unfulfilled') {
+          await fulfillPaidOrderWithPrintful(order.orderId);
+          order = (await getOrderByOrderId(order.orderId)) || order;
+        }
+        return {
+          verified: true,
+          status: 'paid',
+          order,
+          session
+        };
+      }
+
+      let resolvedPaymentId = (params.paymentId || session?.saspayPaymentId || '').trim() || null;
+      const saspaySessionId = (params.saspaySessionId || session?.saspaySessionId || '').trim() || null;
+
+      // Resolve SasPay transaction/payment UUID from checkout session status if needed
+      if (!resolvedPaymentId && saspaySessionId) {
+        const sessionStatus = await getSasPayCheckoutSessionStatus(saspaySessionId);
+        if (sessionStatus.transactionId) {
+          resolvedPaymentId = sessionStatus.transactionId;
+        } else if (sessionStatus.sessionStatus === 'CANCELLED' || sessionStatus.sessionStatus === 'EXPIRED') {
+          const nextState: 'cancelled' | 'failed' =
+            sessionStatus.sessionStatus === 'CANCELLED' ? 'cancelled' : 'failed';
+          if (session) {
+            session = (await updateCheckoutSessionInDb(session.sessionId, { status: nextState })) || session;
+          }
+          if (order) {
+            order = (await updateOrderStatusInDb(order.orderId, { paymentStatus: nextState })) || order;
+            await recordPaymentAttempt({
+              orderDbId: order.id,
+              orderId: order.orderId,
+              provider: 'saspay',
+              paymentReference: session?.paymentReference || order.orderId,
+              saspaySessionId,
+              amountUSD: order.totalUSD,
+              currency: session?.chargeCurrency || 'USD',
+              status: nextState,
+              rawPayload: sessionStatus.raw
+            });
+          }
+          return {
+            verified: false,
+            status: nextState,
+            order,
+            session,
+            error: `SasPay checkout session ${sessionStatus.sessionStatus.toLowerCase()}.`
+          };
+        }
+      }
+
+      if (!resolvedPaymentId) {
+        const fallbackStatus: 'cancelled' | 'failed' | 'pending' =
+          session?.status === 'cancelled' || order?.paymentStatus === 'cancelled'
+            ? 'cancelled'
+            : session?.status === 'failed' || order?.paymentStatus === 'failed'
+            ? 'failed'
+            : 'pending';
+        return {
+          verified: false,
+          status: fallbackStatus,
+          order,
+          session
+        };
+      }
+
+      // Always verify payment status directly with GET /payments/{payment_id}/verify/
+      const verification = await verifySasPayPayment(resolvedPaymentId);
+
+      if (session) {
+        session =
+          (await updateCheckoutSessionInDb(session.sessionId, {
+            saspayPaymentId: verification.paymentId
+          })) || session;
+      }
+
+      if (!verification.verified || verification.status !== 'paid') {
+        if (verification.status === 'failed' || verification.status === 'cancelled') {
+          if (session) {
+            session =
+              (await updateCheckoutSessionInDb(session.sessionId, {
+                status: verification.status,
+                saspayPaymentId: verification.paymentId
+              })) || session;
+          }
+          if (order) {
+            order =
+              (await updateOrderStatusInDb(order.orderId, {
+                paymentStatus: verification.status
+              })) || order;
+            await recordPaymentAttempt({
+              orderDbId: order.id,
+              orderId: order.orderId,
+              provider: 'saspay',
+              paymentReference: session?.paymentReference || order.orderId,
+              saspaySessionId,
+              saspayPaymentId: verification.paymentId,
+              amountUSD: order.totalUSD,
+              currency: verification.currency || session?.chargeCurrency || 'USD',
+              status: verification.status,
+              rawPayload: verification.raw
+            });
+          }
+        }
+
+        return {
+          verified: false,
+          status: verification.status,
+          order,
+          session,
+          error: verification.error
+        };
+      }
+
+      // Anti-tampering check: validate verified SasPay amount & currency against server-calculated charge
+      const expectedCurrency = (session?.chargeCurrency || 'USD').toUpperCase();
+      const expectedAmount = Number(session?.chargeAmount ?? order?.totalUSD ?? 0);
+      const tolerance = expectedCurrency === 'XOF' ? 5 : 0.05;
+
+      if (
+        (verification.currency && verification.currency !== expectedCurrency) ||
+        (typeof verification.amount === 'number' &&
+          expectedAmount > 0 &&
+          verification.amount + tolerance < expectedAmount)
+      ) {
+        if (session) {
+          session = (await updateCheckoutSessionInDb(session.sessionId, { status: 'failed' })) || session;
+        }
+        if (order) {
+          order = (await updateOrderStatusInDb(order.orderId, { paymentStatus: 'failed' })) || order;
+        }
+        return {
+          verified: false,
+          status: 'failed',
+          order,
+          session,
+          error: 'Verified SasPay amount or currency does not match server order total.'
+        };
+      }
+
+      if (!order && session) {
+        const orderId = session.createdOrderId || 'KIL-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+        order = await createOrderInDb({
+          orderId,
+          idempotencyKey: session.idempotencyKey,
+          customerEmail: session.customerEmail,
+          shippingAddress: session.shippingAddress,
+          subtotalUSD: session.subtotalUSD,
+          discountUSD: session.discountUSD,
+          shippingUSD: session.shippingUSD,
+          taxUSD: session.taxUSD,
+          totalUSD: session.totalUSD,
+          currency: session.displayCurrency,
+          language: session.language,
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'unfulfilled',
+          items: session.items
+        });
+      } else if (order) {
+        order =
+          (await updateOrderStatusInDb(order.orderId, {
+            paymentStatus: 'paid'
+          })) || order;
+      }
+
+      if (order) {
+        await recordPaymentAttempt({
+          orderDbId: order.id,
+          orderId: order.orderId,
+          provider: 'saspay',
+          paymentReference: session?.paymentReference || order.orderId,
+          saspaySessionId,
+          saspayPaymentId: verification.paymentId,
+          amountUSD: order.totalUSD,
+          currency: verification.currency || session?.chargeCurrency || 'USD',
+          status: 'paid',
+          rawPayload: verification.raw
+        });
+      }
+
+      if (session) {
+        session =
+          (await updateCheckoutSessionInDb(session.sessionId, {
+            status: 'completed',
+            saspayPaymentId: verification.paymentId,
+            createdOrderId: order?.orderId || session.createdOrderId
+          })) || session;
+      }
+
+      // Only submit order to Printful AFTER verified successful payment
+      if (order) {
+        await fulfillPaidOrderWithPrintful(order.orderId);
+        const latestOrder = (await getOrderByOrderId(order.orderId)) || order;
+
+        await sendTransactionalEmail({
+          to: latestOrder.customerEmail,
+          type: 'payment_confirmation',
+          language: latestOrder.language,
+          order: latestOrder
+        });
+
+        return {
+          verified: true,
+          status: 'paid',
+          order: latestOrder,
+          session
+        };
+      }
+
+      return {
+        verified: true,
+        status: 'paid',
+        order,
+        session
+      };
+    } finally {
+      inFlightFinalizations.delete(lockKey);
+    }
+  })();
+
+  inFlightFinalizations.set(lockKey, promise);
+  return promise;
+}
+
 app.post('/api/checkout/initiate', async (req, res) => {
   try {
     const { items, shippingAddress, customerEmail, currency = 'USD', language = 'en', discountCode } = req.body || {};
@@ -667,6 +984,16 @@ app.post('/api/checkout/initiate', async (req, res) => {
     const emailClean = String(customerEmail).trim().toLowerCase();
     if (!emailClean.includes('@')) {
       return res.status(400).json({ error: 'A valid email address is required.' });
+    }
+
+    const capabilities = getSasPayCapabilities();
+    if (!isSasPayConfigured()) {
+      return res.status(503).json({
+        success: false,
+        environment: capabilities.environment,
+        capabilities,
+        error: capabilities.statusMessage
+      });
     }
 
     const [published, fxSnapshot, settings] = await Promise.all([
@@ -731,26 +1058,32 @@ app.post('/api/checkout/initiate', async (req, res) => {
     }
 
     const taxUSD = 0;
-    const totalUSD = Math.max(0, subtotalUSD - discountUSD + shippingUSD + taxUSD);
-
-    if (!isSasPayConfigured()) {
-      return res.status(503).json({
-        success: false,
-        mode: 'unconfigured',
-        error: 'SasPay payment gateway credentials (SASPAY_API_KEY) are not configured yet. Real payments cannot be processed until active credentials are set.'
-      });
+    const totalUSD = Number(Math.max(0, subtotalUSD - discountUSD + shippingUSD + taxUSD).toFixed(2));
+    if (totalUSD <= 0) {
+      return res.status(400).json({ error: 'Order total must be greater than zero.' });
     }
 
-    const orderId = 'KIL-' + Math.random().toString(36).substring(2, 8).toUpperCase();
-    const idempotencyKey = String(req.headers['x-idempotency-key'] || `idemp_${Date.now()}`);
     const origin = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
-
     const targetCurrency: SupportedCurrency = ['USD', 'EUR', 'GBP', 'XOF'].includes(currency) ? currency : 'USD';
-    const rate = fxSnapshot.rates[targetCurrency] || 1.0;
-    const payableAmount = targetCurrency === 'XOF'
-      ? Math.round(totalUSD * rate)
-      : Number((totalUSD * rate).toFixed(2));
+    const displayRate = fxSnapshot.rates[targetCurrency] || 1.0;
+    const xofRate = fxSnapshot.rates.XOF || 605.0;
 
+    const payableDisplayAmount = targetCurrency === 'XOF'
+      ? Math.round(totalUSD * displayRate)
+      : Number((totalUSD * displayRate).toFixed(2));
+
+    const payableXOF = Math.max(100, Math.round(totalUSD * xofRate));
+
+    // Charge in XOF when XOF is chosen; otherwise USD (globally supported for Visa/Mastercard & Mobile Money conversion on SasPay)
+    const chargeCurrency = targetCurrency === 'XOF' ? 'XOF' : 'USD';
+    const chargeAmount = chargeCurrency === 'XOF' ? payableXOF : totalUSD;
+
+    const orderId = 'KIL-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    const sessionId = 'CHK-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    const paymentReference = 'SAS-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+    const idempotencyKey = String(req.headers['x-idempotency-key'] || `ord_${Date.now()}_${paymentReference}`);
+
+    // Create pending order + checkout session in Supabase before redirecting to SasPay
     const createdOrder = await createOrderInDb({
       orderId,
       idempotencyKey,
@@ -768,166 +1101,240 @@ app.post('/api/checkout/initiate', async (req, res) => {
       items: orderItems
     });
 
-    const sasPayInit = await initializeSasPayPayment({
-      orderId,
-      amount: payableAmount,
-      currency: targetCurrency,
+    await createCheckoutSessionInDb({
+      sessionId,
+      idempotencyKey,
+      paymentReference,
       customerEmail: emailClean,
-      customerName: String(shippingAddress.fullName || 'KILNIE Customer'),
-      callbackUrl: `${origin}/checkout/success?orderId=${encodeURIComponent(orderId)}`,
-      cancelUrl: `${origin}/checkout?cancelled=true&orderId=${encodeURIComponent(orderId)}`,
-      metadata: { orderId, totalUSD }
+      shippingAddress,
+      items: orderItems,
+      subtotalUSD,
+      discountUSD,
+      shippingUSD,
+      taxUSD,
+      totalUSD,
+      displayCurrency: targetCurrency,
+      payableDisplayAmount,
+      payableXOF,
+      chargeCurrency,
+      chargeAmount,
+      language: language === 'fr' ? 'fr' : 'en',
+      paymentProvider: 'saspay',
+      status: 'pending',
+      createdOrderId: createdOrder.orderId
     });
 
-    if (!sasPayInit.ok || !sasPayInit.checkoutUrl) {
-      await updateOrderStatusInDb(orderId, { paymentStatus: 'failed' });
+    const returnUrl = `${origin}/checkout/success?orderId=${encodeURIComponent(createdOrder.orderId)}&sessionId=${encodeURIComponent(sessionId)}&reference=${encodeURIComponent(paymentReference)}`;
+
+    const saspayRes = await createSasPayCheckoutSession({
+      amount: chargeAmount.toFixed(2),
+      currency: chargeCurrency,
+      description: `KILNIE Order ${createdOrder.orderId} (${paymentReference})`,
+      country: resolveCountryCode(shippingAddress.country),
+      customerEmail: emailClean,
+      customerName: String(shippingAddress.fullName || 'KILNIE Customer'),
+      customerPhone: String(shippingAddress.phone || ''),
+      returnUrl,
+      metadata: {
+        order_id: createdOrder.orderId,
+        session_id: sessionId,
+        payment_reference: paymentReference,
+        customer_email: emailClean,
+        display_currency: targetCurrency,
+        display_amount: payableDisplayAmount,
+        total_usd: totalUSD
+      }
+    });
+
+    if (!saspayRes.ok || !saspayRes.checkoutUrl || !saspayRes.saspaySessionId) {
+      await updateCheckoutSessionInDb(sessionId, { status: 'failed' });
+      await updateOrderStatusInDb(createdOrder.orderId, { paymentStatus: 'failed' });
+      await recordPaymentAttempt({
+        orderDbId: createdOrder.id,
+        orderId: createdOrder.orderId,
+        provider: 'saspay',
+        paymentReference,
+        amountUSD: totalUSD,
+        currency: chargeCurrency,
+        status: 'failed',
+        rawPayload: saspayRes.raw || { error: saspayRes.error }
+      });
       return res.status(502).json({
         success: false,
-        error: sasPayInit.error || 'Failed to initialize SasPay payment session.'
+        error: saspayRes.error || 'Failed to initialize SasPay hosted checkout.'
       });
     }
 
-    await recordPaymentAttempt({
-      orderDbId: createdOrder.id,
-      orderId,
-      provider: 'saspay',
-      paymentReference: sasPayInit.paymentReference || orderId,
-      amountUSD: totalUSD,
-      currency: targetCurrency,
-      status: 'pending',
-      rawPayload: sasPayInit.raw
+    await updateCheckoutSessionInDb(sessionId, {
+      saspaySessionId: saspayRes.saspaySessionId
     });
 
-    await sendTransactionalEmail({
-      to: emailClean,
-      type: 'order_confirmation',
-      language: language === 'fr' ? 'fr' : 'en',
-      order: createdOrder
+    await recordPaymentAttempt({
+      orderDbId: createdOrder.id,
+      orderId: createdOrder.orderId,
+      provider: 'saspay',
+      paymentReference,
+      saspaySessionId: saspayRes.saspaySessionId,
+      amountUSD: totalUSD,
+      currency: chargeCurrency,
+      status: 'pending',
+      rawPayload: saspayRes.raw
     });
 
     res.json({
       success: true,
-      mode: 'live',
-      orderId,
-      checkoutUrl: sasPayInit.checkoutUrl
+      environment: capabilities.environment,
+      orderId: createdOrder.orderId,
+      sessionId,
+      paymentReference,
+      saspaySessionId: saspayRes.saspaySessionId,
+      checkoutUrl: saspayRes.checkoutUrl,
+      chargeCurrency,
+      chargeAmount,
+      displayCurrency: targetCurrency,
+      displayAmount: payableDisplayAmount
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Checkout initiation failed' });
   }
 });
 
-// Server-side SasPay verification (never marks paid on client redirect alone)
+app.get('/api/checkout/session/:sessionId', async (req, res) => {
+  try {
+    const param = req.params.sessionId;
+    const session =
+      (await getCheckoutSessionById(param)) ||
+      (await getCheckoutSessionByReference(param)) ||
+      (await getCheckoutSessionByOrderId(param));
+    if (!session) {
+      return res.status(404).json({ error: 'Checkout session not found' });
+    }
+    res.json({
+      session: {
+        sessionId: session.sessionId,
+        paymentReference: session.paymentReference,
+        status: session.status,
+        displayCurrency: session.displayCurrency,
+        payableDisplayAmount: session.payableDisplayAmount,
+        payableXOF: session.payableXOF,
+        chargeCurrency: session.chargeCurrency,
+        chargeAmount: session.chargeAmount,
+        createdOrderId: session.createdOrderId || null
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to load checkout session' });
+  }
+});
+
+// Server-side SasPay verification + Supabase update + Printful fulfillment gating
 app.post('/api/payments/saspay/verify', async (req, res) => {
   try {
-    const { orderId, reference } = req.body || {};
-    const ref = String(reference || orderId || '').trim();
-    if (!ref) {
-      return res.status(400).json({ error: 'Order or payment reference is required.' });
+    const { orderId, sessionId, reference, paymentId } = req.body || {};
+    const cleanOrderId = orderId ? String(orderId).trim() : null;
+    const cleanSessionId = sessionId ? String(sessionId).trim() : null;
+    const cleanReference = reference ? String(reference).trim() : null;
+    const cleanPaymentId = paymentId ? String(paymentId).trim() : null;
+
+    if (!cleanOrderId && !cleanSessionId && !cleanReference && !cleanPaymentId) {
+      return res.status(400).json({ error: 'Order ID, session ID, reference, or payment ID is required.' });
     }
 
-    const order = await getOrderByOrderId(String(orderId || ref));
-    if (!order) {
-      return res.status(404).json({ error: 'Order not found.' });
-    }
-
-    if (order.paymentStatus === 'paid') {
-      return res.json({ verified: true, order });
-    }
-
-    const result = await verifySasPayPayment(ref);
-    await recordPaymentAttempt({
-      orderDbId: order.id,
-      orderId: order.orderId,
-      provider: 'saspay',
-      paymentReference: ref,
-      amountUSD: order.totalUSD,
-      currency: order.currency,
-      status: result.status,
-      rawPayload: result.raw
+    const result = await finalizeSasPayOrderPayment({
+      orderId: cleanOrderId,
+      sessionId: cleanSessionId,
+      reference: cleanReference,
+      paymentId: cleanPaymentId
     });
 
-    if (result.verified && result.status === 'paid') {
-      await updateOrderStatusInDb(order.orderId, { paymentStatus: 'paid' });
-      await fulfillPaidOrderWithPrintful(order.orderId);
-      const updated = await getOrderByOrderId(order.orderId);
-      if (updated) {
-        await sendTransactionalEmail({
-          to: updated.customerEmail,
-          type: 'payment_confirmation',
-          language: updated.language,
-          order: updated
-        });
-      }
-      return res.json({ verified: true, order: updated });
+    if (!result.session && !result.order) {
+      return res.status(404).json({ error: result.error || 'Order or checkout session not found.' });
     }
 
-    if (result.status === 'failed' || result.status === 'cancelled') {
-      await updateOrderStatusInDb(order.orderId, { paymentStatus: result.status });
-    }
-
-    const latest = await getOrderByOrderId(order.orderId);
-    res.json({ verified: false, status: result.status, order: latest, error: result.error });
+    res.json({
+      verified: result.verified,
+      status: result.status,
+      order: result.order || null,
+      session: result.session
+        ? {
+            sessionId: result.session.sessionId,
+            paymentReference: result.session.paymentReference,
+            status: result.session.status,
+            displayCurrency: result.session.displayCurrency,
+            payableDisplayAmount: result.session.payableDisplayAmount,
+            chargeCurrency: result.session.chargeCurrency,
+            chargeAmount: result.session.chargeAmount,
+            createdOrderId: result.session.createdOrderId || null
+          }
+        : null,
+      error: result.error
+    });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Payment verification failed' });
+    res.status(500).json({ error: err.message || 'SasPay payment verification failed' });
   }
 });
 
-app.get('/api/payments/saspay/callback', async (req, res) => {
-  const orderId = String(req.query.orderId || req.query.reference || '');
-  if (!orderId) {
-    return res.redirect('/checkout');
-  }
-  return res.redirect(`/checkout/success?orderId=${encodeURIComponent(orderId)}`);
-});
-
-// SasPay Webhook (HMAC-SHA256 signature required)
+// Secure SasPay Webhook (HMAC-SHA256 on `${timestamp}.${rawBody}`, 5-min timestamp replay guard, + GET /payments/{id}/verify/)
 app.post('/api/webhooks/saspay', async (req: any, res) => {
   try {
-    const signature = (req.headers['x-saspay-signature'] || req.headers['x-signature']) as string | undefined;
-    if (!verifySasPayWebhookSignature(req.rawBody || '', signature)) {
-      return res.status(401).json({ error: 'Invalid SasPay webhook signature.' });
+    if (typeof req.rawBody !== 'string') {
+      return res.status(400).json({ error: 'Raw request body required for signature verification.' });
     }
 
-    const payload = req.body || {};
-    const orderId = String(payload?.data?.reference || payload?.reference || payload?.metadata?.orderId || '');
-    const status = String(payload?.data?.status || payload?.status || '').toLowerCase();
+    const sigCheck = await verifySasPayWebhookSignature({
+      rawBody: req.rawBody,
+      signatureHeader: req.headers['x-webhook-signature'] as string | undefined,
+      timestampHeader: req.headers['x-webhook-timestamp'] as string | undefined
+    });
 
-    if (!orderId) {
-      return res.status(400).json({ error: 'Missing order reference in webhook payload.' });
+    if (!sigCheck.valid) {
+      return res.status(401).json({ error: sigCheck.reason || 'Invalid SasPay webhook signature.' });
     }
 
-    const order = await getOrderByOrderId(orderId);
-    if (!order) {
-      return res.status(404).json({ error: 'Order not found.' });
+    const eventType = String(req.headers['x-webhook-event'] || req.body?.event || '').trim();
+    const data = req.body?.data || {};
+
+    if (eventType === 'webhook.test') {
+      return res.status(200).json({ received: true, test: true });
     }
 
-    if (['paid', 'success', 'succeeded', 'completed'].includes(status)) {
-      await updateOrderStatusInDb(order.orderId, { paymentStatus: 'paid' });
-      await fulfillPaidOrderWithPrintful(order.orderId);
-      await recordPaymentAttempt({
-        orderDbId: order.id,
-        orderId: order.orderId,
-        provider: 'saspay',
-        paymentReference: orderId,
-        amountUSD: order.totalUSD,
-        currency: order.currency,
-        status: 'paid',
-        rawPayload: payload
+    const paymentId = data?.id ? String(data.id).trim() : '';
+    const reference = data?.reference ? String(data.reference).trim() : '';
+    const externalReference = data?.external_reference ? String(data.external_reference).trim() : '';
+    const saspaySessionId = data?.checkout_session ? String(data.checkout_session).trim() : '';
+    const metadata = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+
+    // Deduplicate terminal webhook events to block replay & duplicate order processing
+    if (paymentId && eventType) {
+      const dedupKey = `saspay:${eventType}:${paymentId}`;
+      const isNew = await claimWebhookEventOnce(dedupKey, eventType, paymentId);
+      if (!isNew) {
+        return res.status(200).json({ received: true, duplicate: true });
+      }
+    }
+
+    if (
+      eventType === 'transaction.success' ||
+      eventType === 'transaction.failed' ||
+      eventType === 'transaction.cancelled' ||
+      eventType === 'transaction.created'
+    ) {
+      await finalizeSasPayOrderPayment({
+        paymentId: paymentId || null,
+        saspaySessionId: saspaySessionId || (metadata.saspay_session_id ? String(metadata.saspay_session_id) : null),
+        reference:
+          (metadata.payment_reference ? String(metadata.payment_reference) : null) ||
+          externalReference ||
+          reference ||
+          null,
+        orderId: metadata.order_id ? String(metadata.order_id) : null,
+        sessionId: metadata.session_id ? String(metadata.session_id) : null
       });
-      await sendTransactionalEmail({
-        to: order.customerEmail,
-        type: 'payment_confirmation',
-        language: order.language,
-        order
-      });
-    } else if (['failed', 'declined', 'cancelled', 'canceled'].includes(status)) {
-      const normalized = status.startsWith('cancel') ? 'cancelled' : 'failed';
-      await updateOrderStatusInDb(order.orderId, { paymentStatus: normalized });
     }
 
-    res.json({ received: true });
+    res.status(200).json({ received: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Webhook processing error' });
+    res.status(500).json({ error: err.message || 'SasPay webhook processing error' });
   }
 });
 
@@ -935,7 +1342,7 @@ app.post('/api/webhooks/saspay', async (req: any, res) => {
 app.post('/api/webhooks/printful', async (req: any, res) => {
   try {
     const signature = (req.headers['x-pf-webhook-signature'] || req.headers['x-printful-signature']) as string | undefined;
-    if (!verifyPrintfulWebhookSignature(req.rawBody || '', signature)) {
+    if (!(await verifyPrintfulWebhookSignature(req.rawBody || '', signature))) {
       return res.status(401).json({ error: 'Invalid Printful webhook signature.' });
     }
 

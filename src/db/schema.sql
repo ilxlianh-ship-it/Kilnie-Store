@@ -173,18 +173,58 @@ CREATE TABLE IF NOT EXISTS order_items (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
 );
 
+-- Checkout Sessions table (links internal KILNIE order & payment reference to SasPay hosted checkout)
+CREATE TABLE IF NOT EXISTS checkout_sessions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    session_id TEXT UNIQUE NOT NULL,
+    idempotency_key TEXT UNIQUE NOT NULL,
+    payment_reference TEXT UNIQUE NOT NULL,
+    customer_email TEXT NOT NULL,
+    shipping_address JSONB NOT NULL,
+    items JSONB NOT NULL,
+    subtotal_usd DECIMAL(10, 2) NOT NULL,
+    discount_usd DECIMAL(10, 2) DEFAULT 0.00,
+    shipping_usd DECIMAL(10, 2) NOT NULL,
+    tax_usd DECIMAL(10, 2) NOT NULL,
+    total_usd DECIMAL(10, 2) NOT NULL,
+    display_currency TEXT NOT NULL DEFAULT 'USD',
+    payable_display_amount DECIMAL(12, 2) NOT NULL,
+    payable_xof BIGINT NOT NULL,
+    charge_currency TEXT NOT NULL DEFAULT 'USD',
+    charge_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    language TEXT DEFAULT 'en',
+    payment_provider TEXT NOT NULL DEFAULT 'saspay',
+    saspay_session_id TEXT UNIQUE,
+    saspay_payment_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed', 'cancelled')),
+    created_order_id TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
 -- Payments table
 CREATE TABLE IF NOT EXISTS payments (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
     provider TEXT NOT NULL DEFAULT 'saspay',
     payment_reference TEXT UNIQUE,
+    saspay_session_id TEXT,
+    saspay_payment_id TEXT,
     amount_usd DECIMAL(10, 2) NOT NULL,
     currency TEXT NOT NULL DEFAULT 'USD',
     status TEXT NOT NULL DEFAULT 'pending',
     raw_payload JSONB,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
+-- Webhook delivery deduplication / replay guard
+CREATE TABLE IF NOT EXISTS processed_webhooks (
+    event_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'saspay',
+    event_type TEXT NOT NULL,
+    payment_id TEXT,
+    processed_at TIMESTAMP WITH TIME ZONE DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
 );
 
 -- Wishlists table
@@ -265,7 +305,9 @@ ALTER TABLE variant_costs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE shipping_addresses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE order_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE checkout_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE processed_webhooks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wishlists ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wishlist_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE product_reviews ENABLE ROW LEVEL SECURITY;

@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
-import { Lock, CreditCard, AlertCircle, Truck } from 'lucide-react';
+import type { PaymentCapabilities } from '../types';
+import { Lock, CreditCard, AlertCircle, Truck, ShieldCheck } from 'lucide-react';
 
 export const CheckoutPage: React.FC = () => {
-  const { cart, currency, language, formatPrice, navigate, appliedDiscount, currentUser, showToast, t } = useStore();
+  const { cart, currency, setCurrency, language, formatPrice, navigate, appliedDiscount, currentUser, showToast, t } = useStore();
 
   const [email, setEmail] = useState(currentUser?.email || '');
   const [firstName, setFirstName] = useState(currentUser?.firstName || '');
@@ -23,6 +24,14 @@ export const CheckoutPage: React.FC = () => {
     totalUSD: number;
   }>({ subtotalUSD: 0, discountUSD: 0, shippingUSD: 0, taxUSD: 0, totalUSD: 0 });
 
+  const [fxRates, setFxRates] = useState<{ USD: number; EUR: number; GBP: number; XOF: number }>({
+    USD: 1,
+    EUR: 0.92,
+    GBP: 0.79,
+    XOF: 605
+  });
+
+  const [capabilities, setCapabilities] = useState<PaymentCapabilities | null>(null);
   const [loading, setLoading] = useState(false);
   const [estimatingShipping, setEstimatingShipping] = useState(false);
   const [gatewayNotice, setGatewayNotice] = useState('');
@@ -55,6 +64,20 @@ export const CheckoutPage: React.FC = () => {
   };
 
   useEffect(() => {
+    fetch('/api/payments/capabilities')
+      .then(res => res.json())
+      .then((data: PaymentCapabilities) => setCapabilities(data))
+      .catch(err => console.error('Failed to load payment capabilities:', err));
+
+    fetch('/api/exchange-rates')
+      .then(res => res.json())
+      .then(data => {
+        if (data?.rates) setFxRates(data.rates);
+      })
+      .catch(err => console.error('Failed to load exchange rates:', err));
+  }, []);
+
+  useEffect(() => {
     if (cart.length === 0) {
       navigate('shop');
       return;
@@ -72,6 +95,17 @@ export const CheckoutPage: React.FC = () => {
 
   const handleSubmitCheckout = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!capabilities?.ready) {
+      showToast(
+        capabilities?.statusMessage ||
+          (language === 'fr'
+            ? 'La passerelle de paiement SasPay n’est pas encore configurée.'
+            : 'SasPay hosted checkout is not configured yet.'),
+        'error'
+      );
+      return;
+    }
+
     if (!email || !firstName || !lastName || !addressLine || !city || !postalCode || !country) {
       showToast(
         language === 'fr'
@@ -113,7 +147,23 @@ export const CheckoutPage: React.FC = () => {
       .then(data => {
         setLoading(false);
         if (data.success && data.checkoutUrl) {
-          window.location.href = data.checkoutUrl;
+          try {
+            const parsedUrl = new URL(data.checkoutUrl);
+            if (
+              parsedUrl.protocol === 'https:' &&
+              (parsedUrl.hostname === 'pay.saspay.me' ||
+                parsedUrl.hostname === 'sandbox-checkout.saspay.me' ||
+                parsedUrl.hostname.endsWith('.saspay.me'))
+            ) {
+              window.location.assign(parsedUrl.toString());
+              return;
+            }
+          } catch {
+            // Invalid URL
+          }
+          const msg = 'Invalid SasPay checkout URL received.';
+          setGatewayNotice(msg);
+          showToast(msg, 'error');
         } else {
           const msg = data.error || 'Checkout initiation failed.';
           setGatewayNotice(msg);
@@ -126,6 +176,10 @@ export const CheckoutPage: React.FC = () => {
         showToast('An error occurred during checkout.', 'error');
       });
   };
+
+  const totalUSD = calc.totalUSD || calc.subtotalUSD || 0;
+  const totalEUR = totalUSD * (fxRates.EUR || 0.92);
+  const totalXOF = Math.max(100, Math.round(totalUSD * (fxRates.XOF || 605)));
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
@@ -241,6 +295,8 @@ export const CheckoutPage: React.FC = () => {
                   <option value="Germany">Germany</option>
                   <option value="Senegal">Senegal</option>
                   <option value="Ivory Coast">Ivory Coast</option>
+                  <option value="Benin">Benin</option>
+                  <option value="Togo">Togo</option>
                 </select>
               </div>
             </div>
@@ -268,9 +324,30 @@ export const CheckoutPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Order Summary Box */}
-          <div className="bg-[#FFFCF7] p-6 rounded-2xl border border-[#F2C6D8]/50 space-y-3">
-            <h4 className="font-serif text-lg font-medium">Order Total Summary</h4>
+          {/* Order Summary Box with Currency Selector */}
+          <div className="bg-[#FFFCF7] p-6 rounded-2xl border border-[#F2C6D8]/50 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="font-serif text-lg font-medium">
+                {language === 'fr' ? 'Récapitulatif & Devise' : 'Order Total Summary'}
+              </h4>
+              <div className="flex items-center gap-1.5 text-xs">
+                {(['USD', 'EUR', 'XOF'] as const).map(cur => (
+                  <button
+                    key={cur}
+                    type="button"
+                    onClick={() => setCurrency(cur)}
+                    className={`px-3 py-1 rounded-full font-semibold transition-colors ${
+                      currency === cur
+                        ? 'bg-[#34313A] text-white'
+                        : 'bg-white border border-[#F2C6D8] text-[#34313A] hover:bg-[#F7DDE8]/40'
+                    }`}
+                  >
+                    {cur}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="space-y-2 text-sm text-[#85808A]">
               <div className="flex justify-between">
                 <span>{t('cart_subtotal')} ({cart.reduce((s, i) => s + i.quantity, 0)})</span>
@@ -292,15 +369,69 @@ export const CheckoutPage: React.FC = () => {
               </div>
               <div className="flex justify-between pt-3 border-t border-stone-200 text-base font-semibold text-[#34313A]">
                 <span>{t('cart_total')}</span>
-                <span className="font-serif text-2xl">{formatPrice(calc.totalUSD || calc.subtotalUSD)}</span>
+                <div className="text-right">
+                  <span className="font-serif text-2xl block">{formatPrice(totalUSD)}</span>
+                  <span className="text-[11px] font-normal text-[#85808A]">
+                    ${totalUSD.toFixed(2)} USD · €{totalEUR.toFixed(2)} EUR · {totalXOF.toLocaleString()} XOF
+                  </span>
+                </div>
               </div>
             </div>
           </div>
 
+          {/* SasPay Hosted Checkout Status */}
+          <div className="p-6 rounded-2xl border border-[#F2C6D8]/50 bg-[#FFFCF7] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-[#34313A]" />
+                <h4 className="font-serif text-lg font-medium">
+                  {language === 'fr' ? 'Paiement hébergé sécurisé SasPay' : 'SasPay Hosted Checkout'}
+                </h4>
+              </div>
+              {capabilities?.ready && (
+                <div className="flex items-center gap-2 text-[11px] font-semibold text-[#34313A]">
+                  {capabilities.environment === 'sandbox' && (
+                    <span className="px-2.5 py-1 rounded-md bg-[#FFF0B8] text-[#34313A]">Sandbox Test Mode</span>
+                  )}
+                  <span className="px-2.5 py-1 rounded-md bg-white border border-[#F2C6D8]">Visa / Mastercard</span>
+                  <span className="px-2.5 py-1 rounded-md bg-white border border-[#F2C6D8]">Mobile Money</span>
+                </div>
+              )}
+            </div>
+
+            {capabilities === null ? (
+              <p className="text-xs text-[#85808A]">
+                {language === 'fr' ? 'Vérification de la passerelle SasPay...' : 'Checking SasPay payment gateway availability...'}
+              </p>
+            ) : capabilities.ready ? (
+              <div className="space-y-1.5 text-xs text-[#85808A]">
+                <p>
+                  {language === 'fr'
+                    ? 'Vous allez être redirigé vers la page de paiement hébergée et sécurisée SasPay pour régler par carte bancaire (Visa, Mastercard) ou Mobile Money.'
+                    : 'You will be redirected to SasPay’s encrypted hosted checkout page to pay via Visa, Mastercard, or Mobile Money.'}
+                </p>
+                <p className="text-[#34313A] font-medium">
+                  {language === 'fr'
+                    ? `Montant facturé via SasPay : ${currency === 'XOF' ? `${totalXOF.toLocaleString()} XOF` : `$${totalUSD.toFixed(2)} USD`}. La confection Printful démarre uniquement après vérification serveur du paiement.`
+                    : `SasPay checkout charge: ${currency === 'XOF' ? `${totalXOF.toLocaleString()} XOF` : `$${totalUSD.toFixed(2)} USD`}. Your order is only sent to Printful after server-side payment verification.`}
+                </p>
+              </div>
+            ) : (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-1">
+                <p className="font-semibold">
+                  {language === 'fr'
+                    ? 'Passerelle SasPay en attente de configuration'
+                    : 'SasPay Payment Gateway Configuration Required'}
+                </p>
+                <p>{capabilities.statusMessage}</p>
+              </div>
+            )}
+          </div>
+
           <button
             type="submit"
-            disabled={loading}
-            className="w-full py-4 bg-[#F7DDE8] hover:bg-[#F2C6D8] text-[#34313A] font-semibold rounded-full shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+            disabled={loading || !capabilities?.ready}
+            className="w-full py-4 bg-[#F7DDE8] hover:bg-[#F2C6D8] text-[#34313A] font-semibold rounded-full shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {loading ? t('checkout_processing') : t('checkout_pay_btn')} <CreditCard className="w-5 h-5" />
           </button>

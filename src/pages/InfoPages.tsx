@@ -205,12 +205,12 @@ export const FAQPage: React.FC = () => {
   const items = language === 'fr'
     ? [
         { q: 'Les articles sont-ils fabriqués à la demande ?', a: 'Oui. Chaque commande est lancée en production après vérification du paiement pour éviter tout gaspillage.' },
-        { q: 'Quels moyens de paiement acceptez-vous ?', a: 'Les paiements sont traités de façon sécurisée via la passerelle SasPay dans votre devise (USD, EUR, GBP, XOF).' },
+        { q: 'Quels moyens de paiement acceptez-vous ?', a: 'Les paiements sont traités via la page hébergée sécurisée SasPay (cartes bancaires Visa/Mastercard et Mobile Money) avec affichage en USD, EUR, GBP et XOF.' },
         { q: 'Comment suivre ma commande ?', a: 'Utilisez la page Suivre ma commande avec votre numéro KILNIE et votre e-mail, ou consultez votre espace Mon Compte.' },
       ]
     : [
         { q: 'Are your pieces made to order?', a: 'Yes! Each garment enters Printful production once your payment is verified, avoiding textile waste.' },
-        { q: 'Which payment methods and currencies are supported?', a: 'Checkout is powered by SasPay with live currency display in USD, EUR, GBP, and XOF.' },
+        { q: 'Which payment methods and currencies are supported?', a: 'Payments are processed via SasPay secure hosted checkout (Visa, Mastercard, and Mobile Money) with transparent pricing in USD, EUR, GBP, and XOF.' },
         { q: 'How do I track my order?', a: 'Visit Track My Order with your KILNIE order number and email address, or check your Order History inside My Account.' },
       ];
 

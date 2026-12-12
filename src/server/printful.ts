@@ -1,17 +1,33 @@
-import crypto from 'crypto';
 import type { SyncedProductInput } from './supabaseAdmin';
 
-function getPrintfulConfig() {
+export interface PrintfulEnv {
+  PRINTFUL_API_KEY?: string;
+  PRINTFUL_STORE_ID?: string;
+  PRINTFUL_WEBHOOK_SECRET?: string;
+}
+
+function readPrintfulEnv(key: keyof PrintfulEnv, env?: PrintfulEnv): string {
+  if (env && typeof env[key] === 'string') {
+    return String(env[key]).trim();
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+    return String(process.env[key]).trim();
+  }
+  return '';
+}
+
+function getPrintfulConfig(env?: PrintfulEnv) {
   return {
-    apiKey: (process.env.PRINTFUL_API_KEY || '').trim(),
-    storeId: (process.env.PRINTFUL_STORE_ID || '').trim()
+    apiKey: readPrintfulEnv('PRINTFUL_API_KEY', env),
+    storeId: readPrintfulEnv('PRINTFUL_STORE_ID', env),
+    webhookSecret: readPrintfulEnv('PRINTFUL_WEBHOOK_SECRET', env)
   };
 }
 
-function buildPrintfulHeaders(): Record<string, string> {
-  const { apiKey, storeId } = getPrintfulConfig();
+function buildPrintfulHeaders(env?: PrintfulEnv): Record<string, string> {
+  const { apiKey, storeId } = getPrintfulConfig(env);
   const headers: Record<string, string> = {
-    'Authorization': `Bearer ${apiKey}`,
+    Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json'
   };
   if (storeId) {
@@ -20,18 +36,18 @@ function buildPrintfulHeaders(): Record<string, string> {
   return headers;
 }
 
-export function isPrintfulConfigured(): boolean {
-  return Boolean(getPrintfulConfig().apiKey);
+export function isPrintfulConfigured(env?: PrintfulEnv): boolean {
+  return Boolean(getPrintfulConfig(env).apiKey);
 }
 
-export async function testPrintfulConnection(): Promise<{
+export async function testPrintfulConnection(env?: PrintfulEnv): Promise<{
   apiKeyConfigured: boolean;
   connected: boolean;
   storeName?: string;
   storeId?: number | string;
   error?: string;
 }> {
-  const { apiKey } = getPrintfulConfig();
+  const { apiKey } = getPrintfulConfig(env);
   if (!apiKey) {
     return {
       apiKeyConfigured: false,
@@ -41,9 +57,8 @@ export async function testPrintfulConnection(): Promise<{
   }
 
   try {
-    // Check /store first (works for store-scoped tokens or when X-PF-Store-Id is set)
     const res = await fetch('https://api.printful.com/store', {
-      headers: buildPrintfulHeaders()
+      headers: buildPrintfulHeaders(env)
     });
     const data = await res.json();
 
@@ -56,9 +71,8 @@ export async function testPrintfulConnection(): Promise<{
       };
     }
 
-    // Fallback to /stores for account-level OAuth tokens without X-PF-Store-Id
     const storesRes = await fetch('https://api.printful.com/stores', {
-      headers: buildPrintfulHeaders()
+      headers: buildPrintfulHeaders(env)
     });
     const storesData = await storesRes.json();
     if (storesRes.ok && Array.isArray(storesData?.result) && storesData.result.length > 0) {
@@ -112,13 +126,13 @@ function parseColorAndSize(variantName: string, catalogVariant?: any): { color: 
   return { color: 'Default', size: 'One Size' };
 }
 
-export async function fetchPrintfulSyncProducts(): Promise<SyncedProductInput[]> {
-  const { apiKey } = getPrintfulConfig();
+export async function fetchPrintfulSyncProducts(env?: PrintfulEnv): Promise<SyncedProductInput[]> {
+  const { apiKey } = getPrintfulConfig(env);
   if (!apiKey) {
     throw new Error('PRINTFUL_API_KEY is not configured.');
   }
 
-  const headers = buildPrintfulHeaders();
+  const headers = buildPrintfulHeaders(env);
   const listRes = await fetch('https://api.printful.com/store/products?limit=100', { headers });
   const listJson = await listRes.json();
 
@@ -159,7 +173,6 @@ export async function fetchPrintfulSyncProducts(): Promise<SyncedProductInput[]>
       const catalogVariantId = Number(sv.variant_id || sv.product?.variant_id || 0);
       if (!catalogVariantId) continue;
 
-      // Fetch real catalog variant cost & availability (cached)
       let catalogVariant = catalogVariantCache.get(catalogVariantId);
       if (!catalogVariant) {
         try {
@@ -174,7 +187,6 @@ export async function fetchPrintfulSyncProducts(): Promise<SyncedProductInput[]>
         }
       }
 
-      // Collect genuine mockup preview URLs
       let previewImageUrl: string | null = null;
       if (Array.isArray(sv.files)) {
         for (const f of sv.files) {
@@ -241,9 +253,10 @@ export async function fetchPrintfulSyncProducts(): Promise<SyncedProductInput[]>
 
 export async function calculatePrintfulShippingRates(
   recipient: { address1: string; city: string; country_code: string; zip: string },
-  items: { variant_id: number; quantity: number }[]
+  items: { variant_id: number; quantity: number }[],
+  env?: PrintfulEnv
 ): Promise<{ available: boolean; rates?: any[]; lowestRateUSD?: number; error?: string }> {
-  const { apiKey } = getPrintfulConfig();
+  const { apiKey } = getPrintfulConfig(env);
   if (!apiKey) {
     return { available: false, error: 'PRINTFUL_API_KEY not configured' };
   }
@@ -251,7 +264,7 @@ export async function calculatePrintfulShippingRates(
   try {
     const res = await fetch('https://api.printful.com/shipping/rates', {
       method: 'POST',
-      headers: buildPrintfulHeaders(),
+      headers: buildPrintfulHeaders(env),
       body: JSON.stringify({ recipient, items })
     });
     const data = await res.json();
@@ -273,27 +286,30 @@ export async function calculatePrintfulShippingRates(
   }
 }
 
-export async function createPrintfulOrder(params: {
-  externalId: string;
-  recipient: {
-    name: string;
-    address1: string;
-    city: string;
-    country_code: string;
-    zip: string;
-    email: string;
-    phone?: string;
-  };
-  items: { sync_variant_id?: number; variant_id?: number; quantity: number }[];
-  confirm?: boolean;
-}): Promise<{
+export async function createPrintfulOrder(
+  params: {
+    externalId: string;
+    recipient: {
+      name: string;
+      address1: string;
+      city: string;
+      country_code: string;
+      zip: string;
+      email: string;
+      phone?: string;
+    };
+    items: { sync_variant_id?: number; variant_id?: number; quantity: number }[];
+    confirm?: boolean;
+  },
+  env?: PrintfulEnv
+): Promise<{
   ok: boolean;
   printfulOrderId?: string;
   status?: string;
   raw?: any;
   error?: string;
 }> {
-  const { apiKey } = getPrintfulConfig();
+  const { apiKey } = getPrintfulConfig(env);
   if (!apiKey) {
     return { ok: false, error: 'PRINTFUL_API_KEY is not configured.' };
   }
@@ -305,7 +321,7 @@ export async function createPrintfulOrder(params: {
 
     const res = await fetch(url, {
       method: 'POST',
-      headers: buildPrintfulHeaders(),
+      headers: buildPrintfulHeaders(env),
       body: JSON.stringify({
         external_id: params.externalId,
         recipient: params.recipient,
@@ -337,7 +353,10 @@ export async function createPrintfulOrder(params: {
   }
 }
 
-export async function fetchPrintfulOrderStatus(printfulOrderId: string): Promise<{
+export async function fetchPrintfulOrderStatus(
+  printfulOrderId: string,
+  env?: PrintfulEnv
+): Promise<{
   ok: boolean;
   status?: string;
   trackingNumber?: string | null;
@@ -345,14 +364,14 @@ export async function fetchPrintfulOrderStatus(printfulOrderId: string): Promise
   raw?: any;
   error?: string;
 }> {
-  const { apiKey } = getPrintfulConfig();
+  const { apiKey } = getPrintfulConfig(env);
   if (!apiKey) {
     return { ok: false, error: 'PRINTFUL_API_KEY is not configured.' };
   }
 
   try {
     const res = await fetch(`https://api.printful.com/orders/${encodeURIComponent(printfulOrderId)}`, {
-      headers: buildPrintfulHeaders()
+      headers: buildPrintfulHeaders(env)
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.result) {
@@ -377,19 +396,42 @@ export async function fetchPrintfulOrderStatus(printfulOrderId: string): Promise
   }
 }
 
-export function verifyPrintfulWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
-  const secret = (process.env.PRINTFUL_WEBHOOK_SECRET || '').trim();
-  if (!secret || !signatureHeader) return false;
-
-  const expected = crypto
-    .createHmac('sha256', secret)
-    .update(rawBody)
-    .digest('hex');
-
-  const cleaned = signatureHeader.replace(/^sha256=/i, '').trim();
-  const a = Buffer.from(cleaned, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+function toHexLower(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
+function timingSafeEqualAscii(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export async function verifyPrintfulWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | undefined | null,
+  env?: PrintfulEnv
+): Promise<boolean> {
+  const secret = readPrintfulEnv('PRINTFUL_WEBHOOK_SECRET', env);
+  if (!secret || !signatureHeader) return false;
+
+  const cleaned = signatureHeader.replace(/^sha256=/i, '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(cleaned)) return false;
+
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const macBuffer = await globalThis.crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+  const expected = toHexLower(macBuffer);
+  return timingSafeEqualAscii(cleaned, expected);
+}

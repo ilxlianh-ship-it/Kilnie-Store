@@ -14,6 +14,7 @@ import { ProductDetail } from './pages/ProductDetail';
 import { CartPage } from './pages/CartPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { CheckoutSuccessPage } from './pages/CheckoutSuccessPage';
+import { CheckoutFailedPage } from './pages/CheckoutFailedPage';
 import { TrackOrderPage } from './pages/TrackOrderPage';
 import { LoginPage, RegisterPage, ResetPasswordPage } from './pages/AuthPages';
 import { AccountPage } from './pages/AccountPage';
@@ -27,6 +28,7 @@ function AppContent() {
   useEffect(() => {
     const path = window.location.pathname.replace(/^\/+/, '');
     if (path === 'checkout/success') navigate('checkout-success');
+    else if (path === 'checkout/failed') navigate('checkout-failed');
     else if (path === 'checkout') navigate('checkout');
     else if (path === 'shop') navigate(`shop${window.location.search}`);
     else if (path === 'collections') navigate('collections');
@@ -54,7 +56,8 @@ function AppContent() {
     if (currentRoute === 'product-detail') return <ProductDetail />;
     if (currentRoute === 'cart') return <CartPage />;
     if (currentRoute === 'checkout') return <CheckoutPage />;
-    if (currentRoute === 'checkout-success') return <CheckoutSuccessPage />;
+    if (currentRoute === 'checkout-success' || currentRoute.startsWith('checkout-success?')) return <CheckoutSuccessPage />;
+    if (currentRoute === 'checkout-failed' || currentRoute.startsWith('checkout-failed?')) return <CheckoutFailedPage />;
     if (currentRoute === 'track-order') return <TrackOrderPage />;
     if (currentRoute === 'login') return <LoginPage />;
     if (currentRoute === 'register') return <RegisterPage />;

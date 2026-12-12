@@ -1,8 +1,32 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Product, ProductVariant, OrderRecord, StoreSettings } from '../types';
+import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../types';
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+function sanitizeAndValidateSupabaseUrl(raw: string): { url: string | null; error?: string } {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
+  if (!cleaned) return { url: null };
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { url: null, error: 'SUPABASE_URL must start with https:// (or http://).' };
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.')) {
+      return { url: null, error: 'SUPABASE_URL does not contain a valid Supabase hostname.' };
+    }
+    if (parsed.pathname && parsed.pathname !== '/') {
+      return {
+        url: null,
+        error: 'SUPABASE_URL should be your project API origin (https://<project-ref>.supabase.co) without a path.'
+      };
+    }
+    return { url: parsed.origin };
+  } catch {
+    return { url: null, error: 'SUPABASE_URL is not a valid URL (expected https://<project-ref>.supabase.co).' };
+  }
+}
+
+const RAW_SUPABASE_URL = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+const { url: SUPABASE_URL, error: SUPABASE_URL_ERROR } = sanitizeAndValidateSupabaseUrl(RAW_SUPABASE_URL);
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim().replace(/^["']|["']$/g, '');
 
 let supabaseAdminClient: SupabaseClient | null = null;
 
@@ -18,6 +42,7 @@ if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
 // Clean in-memory fallback store (strictly empty until synced with Printful; no demo data!)
 let memoryProducts: Product[] = [];
 let memoryOrders: OrderRecord[] = [];
+let memoryCheckoutSessions: CheckoutSessionRecord[] = [];
 let memoryPayments: any[] = [];
 let memorySubscribers: string[] = [];
 let memoryContacts: any[] = [];
@@ -54,7 +79,11 @@ export async function verifySupabaseCustomerToken(token: string): Promise<{ user
 
 export async function testSupabaseConnection(): Promise<{ configured: boolean; connected: boolean; error?: string }> {
   if (!supabaseAdminClient) {
-    return { configured: false, connected: false, error: 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured.' };
+    return {
+      configured: Boolean(RAW_SUPABASE_URL.trim() && SUPABASE_SERVICE_ROLE_KEY),
+      connected: false,
+      error: SUPABASE_URL_ERROR || 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not configured.'
+    };
   }
   try {
     const { error } = await supabaseAdminClient.from('products').select('id').limit(1);
@@ -760,6 +789,21 @@ export async function getOrderByOrderId(orderId: string): Promise<OrderRecord | 
   return mapOrderRow(data);
 }
 
+export async function getOrderByIdempotencyKey(idempotencyKey: string): Promise<OrderRecord | null> {
+  if (!supabaseAdminClient) {
+    return memoryOrders.find((o: any) => o.idempotencyKey === idempotencyKey) || null;
+  }
+
+  const { data, error } = await supabaseAdminClient
+    .from('orders')
+    .select('*, order_items(*)')
+    .eq('idempotency_key', idempotencyKey)
+    .maybeSingle();
+
+  if (error || !data) return null;
+  return mapOrderRow(data);
+}
+
 export async function getOrderByPrintfulOrderId(printfulOrderId: string): Promise<OrderRecord | null> {
   if (!supabaseAdminClient) {
     return memoryOrders.find(o => o.printfulOrderId === printfulOrderId) || null;
@@ -857,18 +901,243 @@ export async function updateOrderStatusInDb(
   return getOrderByOrderId(orderId);
 }
 
+const memoryProcessedWebhooks = new Set<string>();
+
+function mapCheckoutSessionRow(row: any): CheckoutSessionRecord {
+  return {
+    sessionId: row.session_id,
+    idempotencyKey: row.idempotency_key,
+    paymentReference: row.payment_reference || row.session_id,
+    customerEmail: row.customer_email,
+    shippingAddress: row.shipping_address,
+    items: Array.isArray(row.items) ? row.items : [],
+    subtotalUSD: Number(row.subtotal_usd),
+    discountUSD: Number(row.discount_usd),
+    shippingUSD: Number(row.shipping_usd),
+    taxUSD: Number(row.tax_usd),
+    totalUSD: Number(row.total_usd),
+    displayCurrency: row.display_currency,
+    payableDisplayAmount: Number(row.payable_display_amount),
+    payableXOF: Number(row.payable_xof),
+    chargeCurrency: row.charge_currency || 'USD',
+    chargeAmount: Number(row.charge_amount ?? row.total_usd),
+    language: row.language || 'en',
+    paymentProvider: 'saspay',
+    saspaySessionId: row.saspay_session_id || null,
+    saspayPaymentId: row.saspay_payment_id || null,
+    status: row.status,
+    createdOrderId: row.created_order_id || null,
+    createdAt: row.created_at
+  };
+}
+
+export async function createCheckoutSessionInDb(session: Omit<CheckoutSessionRecord, 'createdAt'>): Promise<CheckoutSessionRecord> {
+  const fullSession: CheckoutSessionRecord = {
+    ...session,
+    createdAt: new Date().toISOString()
+  };
+
+  memoryCheckoutSessions.unshift(fullSession);
+
+  if (!supabaseAdminClient) {
+    return fullSession;
+  }
+
+  try {
+    const { data, error } = await supabaseAdminClient
+      .from('checkout_sessions')
+      .insert({
+        session_id: fullSession.sessionId,
+        idempotency_key: fullSession.idempotencyKey,
+        payment_reference: fullSession.paymentReference,
+        customer_email: fullSession.customerEmail.toLowerCase(),
+        shipping_address: fullSession.shippingAddress,
+        items: fullSession.items,
+        subtotal_usd: fullSession.subtotalUSD,
+        discount_usd: fullSession.discountUSD,
+        shipping_usd: fullSession.shippingUSD,
+        tax_usd: fullSession.taxUSD,
+        total_usd: fullSession.totalUSD,
+        display_currency: fullSession.displayCurrency,
+        payable_display_amount: fullSession.payableDisplayAmount,
+        payable_xof: fullSession.payableXOF,
+        charge_currency: fullSession.chargeCurrency,
+        charge_amount: fullSession.chargeAmount,
+        language: fullSession.language,
+        payment_provider: fullSession.paymentProvider,
+        saspay_session_id: fullSession.saspaySessionId || null,
+        saspay_payment_id: fullSession.saspayPaymentId || null,
+        status: fullSession.status,
+        created_order_id: fullSession.createdOrderId || null
+      })
+      .select('*')
+      .single();
+
+    if (!error && data) {
+      return mapCheckoutSessionRow(data);
+    }
+  } catch {
+    // Graceful fallback to in-memory session if checkout_sessions table is not migrated yet
+  }
+
+  return fullSession;
+}
+
+export async function getCheckoutSessionById(sessionId: string): Promise<CheckoutSessionRecord | null> {
+  if (supabaseAdminClient) {
+    try {
+      const { data, error } = await supabaseAdminClient
+        .from('checkout_sessions')
+        .select('*')
+        .eq('session_id', sessionId)
+        .maybeSingle();
+      if (!error && data) {
+        return mapCheckoutSessionRow(data);
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+  return memoryCheckoutSessions.find(s => s.sessionId === sessionId) || null;
+}
+
+export async function getCheckoutSessionByOrderId(orderId: string): Promise<CheckoutSessionRecord | null> {
+  if (supabaseAdminClient) {
+    try {
+      const { data, error } = await supabaseAdminClient
+        .from('checkout_sessions')
+        .select('*')
+        .eq('created_order_id', orderId)
+        .maybeSingle();
+      if (!error && data) {
+        return mapCheckoutSessionRow(data);
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+  return memoryCheckoutSessions.find(s => s.createdOrderId === orderId) || null;
+}
+
+export async function getCheckoutSessionByReference(paymentReference: string): Promise<CheckoutSessionRecord | null> {
+  if (supabaseAdminClient) {
+    try {
+      const { data, error } = await supabaseAdminClient
+        .from('checkout_sessions')
+        .select('*')
+        .eq('payment_reference', paymentReference)
+        .maybeSingle();
+      if (!error && data) {
+        return mapCheckoutSessionRow(data);
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+  return memoryCheckoutSessions.find(s => s.paymentReference === paymentReference) || null;
+}
+
+export async function getCheckoutSessionBySasPaySessionId(saspaySessionId: string): Promise<CheckoutSessionRecord | null> {
+  if (supabaseAdminClient) {
+    try {
+      const { data, error } = await supabaseAdminClient
+        .from('checkout_sessions')
+        .select('*')
+        .eq('saspay_session_id', saspaySessionId)
+        .maybeSingle();
+      if (!error && data) {
+        return mapCheckoutSessionRow(data);
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+  return memoryCheckoutSessions.find(s => s.saspaySessionId === saspaySessionId) || null;
+}
+
+export async function getCheckoutSessionBySasPayPaymentId(saspayPaymentId: string): Promise<CheckoutSessionRecord | null> {
+  if (supabaseAdminClient) {
+    try {
+      const { data, error } = await supabaseAdminClient
+        .from('checkout_sessions')
+        .select('*')
+        .eq('saspay_payment_id', saspayPaymentId)
+        .maybeSingle();
+      if (!error && data) {
+        return mapCheckoutSessionRow(data);
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+  return memoryCheckoutSessions.find(s => s.saspayPaymentId === saspayPaymentId) || null;
+}
+
+export async function updateCheckoutSessionInDb(
+  sessionId: string,
+  updates: {
+    saspaySessionId?: string | null;
+    saspayPaymentId?: string | null;
+    status?: CheckoutSessionRecord['status'];
+    createdOrderId?: string | null;
+  }
+): Promise<CheckoutSessionRecord | null> {
+  const idx = memoryCheckoutSessions.findIndex(s => s.sessionId === sessionId);
+  if (idx !== -1) {
+    memoryCheckoutSessions[idx] = {
+      ...memoryCheckoutSessions[idx],
+      saspaySessionId: updates.saspaySessionId !== undefined ? updates.saspaySessionId : memoryCheckoutSessions[idx].saspaySessionId,
+      saspayPaymentId: updates.saspayPaymentId !== undefined ? updates.saspayPaymentId : memoryCheckoutSessions[idx].saspayPaymentId,
+      status: updates.status ?? memoryCheckoutSessions[idx].status,
+      createdOrderId: updates.createdOrderId !== undefined ? updates.createdOrderId : memoryCheckoutSessions[idx].createdOrderId
+    };
+  }
+
+  if (supabaseAdminClient) {
+    try {
+      const dbUpdates: Record<string, any> = { updated_at: new Date().toISOString() };
+      if (updates.saspaySessionId !== undefined) dbUpdates.saspay_session_id = updates.saspaySessionId;
+      if (updates.saspayPaymentId !== undefined) dbUpdates.saspay_payment_id = updates.saspayPaymentId;
+      if (updates.status !== undefined) dbUpdates.status = updates.status;
+      if (updates.createdOrderId !== undefined) dbUpdates.created_order_id = updates.createdOrderId;
+
+      const { data, error } = await supabaseAdminClient
+        .from('checkout_sessions')
+        .update(dbUpdates)
+        .eq('session_id', sessionId)
+        .select('*')
+        .maybeSingle();
+      if (!error && data) {
+        return mapCheckoutSessionRow(data);
+      }
+    } catch {
+      // Fallback to in-memory
+    }
+  }
+
+  return idx !== -1 ? memoryCheckoutSessions[idx] : null;
+}
+
 export async function recordPaymentAttempt(params: {
   orderDbId?: string;
   orderId: string;
   provider: 'saspay';
   paymentReference: string;
+  saspaySessionId?: string | null;
+  saspayPaymentId?: string | null;
   amountUSD: number;
   currency: string;
   status: string;
   rawPayload?: any;
 }): Promise<void> {
   if (!supabaseAdminClient) {
-    memoryPayments.push({ ...params, createdAt: new Date().toISOString() });
+    const existingIdx = memoryPayments.findIndex(p => p.paymentReference === params.paymentReference);
+    const entry = { ...params, updatedAt: new Date().toISOString() };
+    if (existingIdx !== -1) {
+      memoryPayments[existingIdx] = { ...memoryPayments[existingIdx], ...entry };
+    } else {
+      memoryPayments.push({ ...entry, createdAt: new Date().toISOString() });
+    }
     return;
   }
 
@@ -889,12 +1158,51 @@ export async function recordPaymentAttempt(params: {
       order_id: orderUuid,
       provider: params.provider,
       payment_reference: params.paymentReference,
+      saspay_session_id: params.saspaySessionId || null,
+      saspay_payment_id: params.saspayPaymentId || null,
       amount_usd: params.amountUSD,
       currency: params.currency,
       status: params.status,
       raw_payload: params.rawPayload || null,
       updated_at: new Date().toISOString()
     }, { onConflict: 'payment_reference' });
+}
+
+export async function claimWebhookEventOnce(
+  eventKey: string,
+  eventType: string,
+  paymentId?: string | null
+): Promise<boolean> {
+  if (memoryProcessedWebhooks.has(eventKey)) {
+    return false;
+  }
+
+  if (supabaseAdminClient) {
+    try {
+      const { error } = await supabaseAdminClient
+        .from('processed_webhooks')
+        .insert({
+          event_key: eventKey,
+          provider: 'saspay',
+          event_type: eventType,
+          payment_id: paymentId || null
+        });
+      if (error) {
+        if (error.code === '23505') {
+          memoryProcessedWebhooks.add(eventKey);
+          return false;
+        }
+      } else {
+        memoryProcessedWebhooks.add(eventKey);
+        return true;
+      }
+    } catch {
+      // Fallback to in-memory deduplication if processed_webhooks table is not migrated yet
+    }
+  }
+
+  memoryProcessedWebhooks.add(eventKey);
+  return true;
 }
 
 export async function addNewsletterSubscriber(email: string): Promise<void> {

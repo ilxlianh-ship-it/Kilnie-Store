@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useStore } from '../context/StoreContext';
-import { Product, OrderRecord, StoreSettings } from '../types';
+import { Product, OrderRecord, StoreSettings, PaymentCapabilities } from '../types';
 import {
   Shield, RefreshCw, Check, AlertCircle, Edit2, X, Lock, LogOut,
   Database, Package, Settings as SettingsIcon, Plus, Trash2, Mail
@@ -19,7 +19,10 @@ interface AdminStatus {
     connected: boolean;
     error?: string;
   };
-  sasPayConfigured: boolean;
+  saspay?: PaymentCapabilities & {
+    connected?: boolean;
+    error?: string;
+  };
   emailConfigured: boolean;
   fxSource?: string;
 }
@@ -41,6 +44,7 @@ export const AdminManagement: React.FC = () => {
   const [status, setStatus] = useState<AdminStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [checkingSasPay, setCheckingSasPay] = useState(false);
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [newImageUrl, setNewImageUrl] = useState('');
@@ -198,6 +202,41 @@ export const AdminManagement: React.FC = () => {
     } catch {
       setSyncingOrderId(null);
       showToast('Network error syncing order.', 'error');
+    }
+  };
+
+  const handleVerifySasPay = async () => {
+    if (!adminToken) return;
+    setCheckingSasPay(true);
+    try {
+      const res = await fetch('/api/admin/saspay/verify-connection', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      const data = await res.json();
+      setCheckingSasPay(false);
+      if (data.capabilities) {
+        setStatus(prev =>
+          prev
+            ? {
+                ...prev,
+                saspay: {
+                  ...data.capabilities,
+                  connected: data.connected,
+                  error: data.error
+                }
+              }
+            : prev
+        );
+      }
+      if (data.connected) {
+        showToast(`SasPay (${data.environment}) API connected cleanly.`, 'success');
+      } else {
+        showToast(data.error || 'SasPay connection check failed.', 'error');
+      }
+    } catch {
+      setCheckingSasPay(false);
+      showToast('Unable to verify SasPay connection.', 'error');
     }
   };
 
@@ -387,11 +426,39 @@ export const AdminManagement: React.FC = () => {
             <p className="text-xs text-amber-800 bg-amber-50 p-3 rounded-xl">{status.supabase.error}</p>
           )}
           <div className="text-xs text-[#85808A] grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-            <p>SasPay Gateway: <b>{status?.sasPayConfigured ? 'Configured' : 'SASPAY_API_KEY missing'}</b></p>
+            <p>
+              SasPay API:{' '}
+              <b className={status?.saspay?.connected ? 'text-emerald-700' : 'text-amber-700'}>
+                {status?.saspay?.configured
+                  ? `${status.saspay.connected ? 'Connected' : 'Configured'} (${status.saspay.environment})`
+                  : 'SASPAY_API_KEY missing'}
+              </b>
+            </p>
+            <p>
+              SasPay Webhook Secret:{' '}
+              <b className={status?.saspay?.webhookConfigured ? 'text-emerald-700' : 'text-amber-700'}>
+                {status?.saspay?.webhookConfigured ? 'Configured' : 'Missing'}
+              </b>
+            </p>
             <p className="flex items-center gap-1">
               <Mail className="w-3.5 h-3.5" /> Transactional Email: <b>{status?.emailConfigured ? 'Resend Active' : 'Not Configured'}</b>
             </p>
             <p>FX Rates Source: <b>{status?.fxSource === 'live' ? 'Live API' : 'Fallback'}</b></p>
+          </div>
+          {(status?.saspay?.error || status?.saspay?.statusMessage) && (
+            <p className="text-[11px] text-[#85808A] bg-[#FFFCF7] p-3 rounded-xl border border-[#F2C6D8]/30">
+              {status.saspay.error || status.saspay.statusMessage}
+            </p>
+          )}
+          <div className="flex justify-end pt-1">
+            <button
+              onClick={handleVerifySasPay}
+              disabled={checkingSasPay}
+              className="inline-flex items-center gap-2 px-5 py-2 bg-[#FFFCF7] border border-[#F2C6D8] hover:bg-[#F7DDE8]/40 text-[#34313A] rounded-full text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingSasPay ? 'animate-spin' : ''}`} />
+              {checkingSasPay ? 'Checking SasPay...' : 'Test SasPay Connection'}
+            </button>
           </div>
         </div>
       </div>

@@ -1,5 +1,20 @@
 import type { Language, OrderRecord } from '../types';
 
+export interface EmailEnv {
+  RESEND_API_KEY?: string;
+  EMAIL_FROM?: string;
+}
+
+function readEmailEnv(key: keyof EmailEnv, env?: EmailEnv): string {
+  if (env && typeof env[key] === 'string') {
+    return String(env[key]).trim();
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+    return String(process.env[key]).trim();
+  }
+  return '';
+}
+
 export type EmailEventType =
   | 'registration'
   | 'order_confirmation'
@@ -8,8 +23,8 @@ export type EmailEventType =
   | 'tracking_update'
   | 'password_reset';
 
-export function isEmailConfigured(): boolean {
-  return Boolean((process.env.RESEND_API_KEY || '').trim() && (process.env.EMAIL_FROM || '').trim());
+export function isEmailConfigured(env?: EmailEnv): boolean {
+  return Boolean(readEmailEnv('RESEND_API_KEY', env) && readEmailEnv('EMAIL_FROM', env));
 }
 
 function escapeHtml(str: string): string {
@@ -151,16 +166,19 @@ export function buildTransactionalEmail(
   return { subject, html, text };
 }
 
-export async function sendTransactionalEmail(params: {
-  to: string;
-  type: EmailEventType;
-  language?: Language;
-  firstName?: string;
-  order?: OrderRecord;
-  resetUrl?: string;
-}): Promise<{ sent: boolean; reason?: string }> {
-  const apiKey = (process.env.RESEND_API_KEY || '').trim();
-  const from = (process.env.EMAIL_FROM || '').trim();
+export async function sendTransactionalEmail(
+  params: {
+    to: string;
+    type: EmailEventType;
+    language?: Language;
+    firstName?: string;
+    order?: OrderRecord;
+    resetUrl?: string;
+  },
+  env?: EmailEnv
+): Promise<{ sent: boolean; reason?: string }> {
+  const apiKey = readEmailEnv('RESEND_API_KEY', env);
+  const from = readEmailEnv('EMAIL_FROM', env);
 
   if (!apiKey || !from) {
     return { sent: false, reason: 'RESEND_API_KEY or EMAIL_FROM not configured.' };

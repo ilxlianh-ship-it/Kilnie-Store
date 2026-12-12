@@ -110,3 +110,42 @@ export interface StoreSettings {
   freeShippingThresholdUSD: number;
   supportEmail: string;
 }
+
+export interface PaymentCapabilities {
+  provider: 'saspay';
+  configured: boolean;
+  environment: 'sandbox' | 'live';
+  apiBaseUrl: string;
+  webhookConfigured: boolean;
+  supportedDisplayCurrencies: Currency[];
+  supportedMethods: string[];
+  ready: boolean;
+  configurationWarning?: string | null;
+  statusMessage: string;
+}
+
+export interface CheckoutSessionRecord {
+  sessionId: string;
+  idempotencyKey: string;
+  paymentReference: string;
+  customerEmail: string;
+  shippingAddress: ShippingAddress;
+  items: any[];
+  subtotalUSD: number;
+  discountUSD: number;
+  shippingUSD: number;
+  taxUSD: number;
+  totalUSD: number;
+  displayCurrency: Currency;
+  payableDisplayAmount: number;
+  payableXOF: number;
+  chargeCurrency: string;
+  chargeAmount: number;
+  language: Language;
+  paymentProvider: 'saspay';
+  saspaySessionId?: string | null;
+  saspayPaymentId?: string | null;
+  status: 'pending' | 'completed' | 'failed' | 'cancelled';
+  createdOrderId?: string | null;
+  createdAt: string;
+}
