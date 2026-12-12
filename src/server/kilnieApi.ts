@@ -878,7 +878,26 @@ export async function handlePrintfulWebhookRequest(request: Request, env: Kilnie
       return jsonResponse({ error: 'Invalid Printful webhook JSON payload.' }, 400);
     }
 
-    const eventType = String(payload?.type || '');
+    const eventType = String(payload?.type || payload?.event || '').trim().toLowerCase();
+
+    if (eventType === 'product_synced' || eventType === 'product_updated') {
+      try {
+        const syncedInputs = await fetchPrintfulSyncProducts(env);
+        const { syncedCount } = await upsertServerlessSyncedProducts(supabase, syncedInputs);
+        return jsonResponse({ received: true, productSynced: true, syncedCount });
+      } catch (syncErr: any) {
+        return jsonResponse({ error: redactSecretTokens(syncErr.message || 'Product sync failed') }, 500);
+      }
+    }
+
+    if (eventType === 'product_deleted') {
+      const syncProductId = payload?.data?.sync_product?.id || payload?.data?.id || payload?.sync_product_id;
+      if (syncProductId) {
+        await supabase.from('products').delete().eq('printful_product_id', Number(syncProductId));
+      }
+      return jsonResponse({ received: true, productDeleted: true });
+    }
+
     const pfOrder = payload?.data?.order || {};
     const shipment = payload?.data?.shipment || {};
 

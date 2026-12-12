@@ -12,13 +12,13 @@ const DEFAULT_LIVE_BASE_URL = 'https://api.saspay.me/api/v1';
 const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300; // 5 minutes per SasPay docs
 
 function readEnv(key: keyof SasPayEnv, env?: SasPayEnv): string {
+  let val = '';
   if (env && typeof env[key] === 'string') {
-    return String(env[key]).trim();
+    val = String(env[key]);
+  } else if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
+    val = String(process.env[key]);
   }
-  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string') {
-    return String(process.env[key]).trim();
-  }
-  return '';
+  return val.trim().replace(/^["']|["']$/g, '').trim();
 }
 
 export function redactSecretTokens(input: string): string {
@@ -32,10 +32,14 @@ export function redactSecretTokens(input: string): string {
 
 function isAllowedSasPayApiBaseUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl);
+    const cleaned = String(rawUrl || '').trim().replace(/^["']|["']$/g, '').trim();
+    const parsed = new URL(cleaned);
     return (
-      parsed.protocol === 'https:' &&
-      (parsed.hostname === 'api.saspay.me' || parsed.hostname === 'sandbox-api.saspay.me')
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      (parsed.hostname === 'api.saspay.me' ||
+        parsed.hostname === 'sandbox-api.saspay.me' ||
+        parsed.hostname === 'saspay.me' ||
+        parsed.hostname.endsWith('.saspay.me'))
     );
   } catch {
     return false;
@@ -44,7 +48,8 @@ function isAllowedSasPayApiBaseUrl(rawUrl: string): boolean {
 
 export function isAllowedSasPayCheckoutUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl);
+    const cleaned = String(rawUrl || '').trim().replace(/^["']|["']$/g, '').trim();
+    const parsed = new URL(cleaned);
     return (
       parsed.protocol === 'https:' &&
       (parsed.hostname === 'pay.saspay.me' ||
@@ -66,7 +71,10 @@ export function getSasPayConfig(env?: SasPayEnv) {
   const environment: SasPayEnvironment = isExplicitLive ? 'live' : 'sandbox';
 
   const defaultBaseUrl = environment === 'live' ? DEFAULT_LIVE_BASE_URL : DEFAULT_SANDBOX_BASE_URL;
-  const candidateBaseUrl = rawBaseUrl || defaultBaseUrl;
+  let candidateBaseUrl = rawBaseUrl || defaultBaseUrl;
+  if (candidateBaseUrl && !candidateBaseUrl.includes('/v1') && isAllowedSasPayApiBaseUrl(candidateBaseUrl)) {
+    candidateBaseUrl = `${candidateBaseUrl}/api/v1`;
+  }
   const validBaseUrl = isAllowedSasPayApiBaseUrl(candidateBaseUrl);
   const apiBaseUrl = validBaseUrl ? candidateBaseUrl : defaultBaseUrl;
 
