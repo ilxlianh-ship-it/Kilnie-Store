@@ -528,16 +528,22 @@ app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/api/admin/printful/register-webhook', requireAdmin, async (_req, res) => {
+app.post('/api/admin/printful/register-webhook', requireAdmin, async (req, res) => {
   if (!isPrintfulConfigured()) {
     return res.status(400).json({ error: 'PRINTFUL_API_KEY environment variable is not configured.' });
   }
-  const targetUrl = 'https://kilniestore.netlify.app/.netlify/functions/printful-webhook';
+  const explicitAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const vercelProdUrl = (process.env.VERCEL_PROJECT_PRODUCTION_URL || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const reqOrigin = `${req.protocol}://${req.get('host')}`.replace(/\/+$/, '');
+  const baseOrigin = explicitAppUrl || (vercelProdUrl ? `https://${vercelProdUrl}` : reqOrigin);
+  const customWebhookUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : '';
+  const targetUrl = customWebhookUrl || `${baseOrigin}/api/webhooks/printful`;
   const reg = await registerPrintfulWebhook(targetUrl);
   if (reg.ok) {
     return res.json({
       success: true,
-      message: 'Printful webhook successfully registered for product_synced and order events.',
+      webhookUrl: targetUrl,
+      message: `Printful webhook successfully registered at ${targetUrl} for product_synced and order events.`,
       result: reg.result
     });
   }

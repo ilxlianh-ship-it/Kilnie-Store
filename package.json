@@ -7,6 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build && esbuild server.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist-server/server.js --external:vite --external:@vitejs/devtools/config",
     "build:netlify": "vite build",
+    "build:vercel": "vite build",
     "start": "NODE_ENV=production node dist-server/server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",

@@ -35,6 +35,58 @@ let lastPrintfulSyncLog = {
   errors: [] as string[],
   status: 'idle' as 'idle' | 'success' | 'partial' | 'failed'
 };
+
+type PrintfulSyncLogRecord = typeof lastPrintfulSyncLog;
+
+async function saveLastPrintfulSyncLog(
+  supabase: SupabaseClient | null,
+  entry: PrintfulSyncLogRecord
+): Promise<void> {
+  lastPrintfulSyncLog = entry;
+  if (!supabase) return;
+  try {
+    await supabase.from('admin_config').upsert(
+      {
+        id: 'printful_last_sync',
+        password_hash: JSON.stringify(entry),
+        updated_at: new Date().toISOString()
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Non-fatal: in-memory log remains available for warm instances
+  }
+}
+
+async function loadLastPrintfulSyncLog(
+  supabase: SupabaseClient | null
+): Promise<PrintfulSyncLogRecord> {
+  if (!supabase) return lastPrintfulSyncLog;
+  try {
+    const { data } = await supabase
+      .from('admin_config')
+      .select('password_hash')
+      .eq('id', 'printful_last_sync')
+      .maybeSingle();
+    if (data?.password_hash) {
+      const parsed = JSON.parse(String(data.password_hash));
+      if (parsed && typeof parsed === 'object' && typeof parsed.status === 'string') {
+        lastPrintfulSyncLog = {
+          timestamp: String(parsed.timestamp || ''),
+          totalFound: Number(parsed.totalFound || 0),
+          importedCount: Number(parsed.importedCount || 0),
+          failedCount: Number(parsed.failedCount || 0),
+          errors: Array.isArray(parsed.errors) ? parsed.errors.map(String) : [],
+          status: parsed.status as PrintfulSyncLogRecord['status']
+        };
+      }
+    }
+  } catch {
+    // Fallback to in-memory snapshot
+  }
+  return lastPrintfulSyncLog;
+}
+
 import { EmailEnv, isEmailConfigured, sendTransactionalEmail } from './emails';
 import {
   ServerlessAuthEnv,
@@ -80,6 +132,28 @@ function readRuntimeEnvValue(key: keyof KilnieEnv): string | undefined {
     return process.env[key];
   }
   return undefined;
+}
+
+function resolvePublicBaseUrl(requestUrl: URL, env: KilnieEnv): string {
+  const explicitAppUrl = String(env.APP_URL || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
+  if (explicitAppUrl) return explicitAppUrl;
+
+  if (requestUrl.protocol === 'https:' && !requestUrl.hostname.includes('localhost')) {
+    return requestUrl.origin.replace(/\/+$/, '');
+  }
+
+  const vercelProdUrl =
+    typeof process !== 'undefined' ? String(process.env?.VERCEL_PROJECT_PRODUCTION_URL || '').trim() : '';
+  if (vercelProdUrl) {
+    return `https://${vercelProdUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+
+  const vercelUrl = typeof process !== 'undefined' ? String(process.env?.VERCEL_URL || '').trim() : '';
+  if (vercelUrl) {
+    return `https://${vercelUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+
+  return requestUrl.origin.replace(/\/+$/, '');
 }
 
 export function resolveRuntimeKilnieEnv(overrides?: Partial<KilnieEnv>): KilnieEnv {
@@ -911,14 +985,14 @@ export async function handlePrintfulWebhookRequest(request: Request, env: Kilnie
           ? await fetchPrintfulSingleSyncProduct(syncProductId, env)
           : await fetchPrintfulSyncProducts(env);
         const { syncedCount } = await upsertServerlessSyncedProducts(supabase, syncResult.products);
-        lastPrintfulSyncLog = {
+        await saveLastPrintfulSyncLog(supabase, {
           timestamp: new Date().toISOString(),
           totalFound: syncResult.totalFound,
           importedCount: syncedCount,
           failedCount: syncResult.failedCount,
           errors: syncResult.errors,
           status: syncResult.failedCount > 0 ? (syncedCount > 0 ? 'partial' : 'failed') : 'success'
-        };
+        });
         return jsonResponse({
           received: true,
           productSynced: true,
@@ -1031,7 +1105,7 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       const caps = getSasPayCapabilities(env);
       const payload = {
         ok: true,
-        runtime: 'netlify-functions',
+        runtime: typeof process !== 'undefined' && process.env?.VERCEL ? 'vercel-serverless' : 'netlify-functions',
         service: 'kilnie-api',
         supabaseConfigured,
         printfulConfigured: isPrintfulConfigured(env),
@@ -1074,7 +1148,7 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       }
       if (!supabase) {
         return jsonResponse(
-          { error: 'Set ADMIN_PASSCODE or configure Supabase secrets in Netlify environment variables before running setup.' },
+          { error: 'Set ADMIN_PASSCODE or configure Supabase secrets in server environment variables before running setup.' },
           503
         );
       }
@@ -1130,7 +1204,7 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
 
       const token = await signAdminTokenWeb(env);
       if (!token) {
-        return jsonResponse({ error: 'Configure ADMIN_PASSCODE or ADMIN_SESSION_SECRET in Netlify environment variables.' }, 503);
+        return jsonResponse({ error: 'Configure ADMIN_PASSCODE or ADMIN_SESSION_SECRET in server environment variables.' }, 503);
       }
       return jsonResponse({ success: true, token });
     }
@@ -1214,17 +1288,18 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       const denied = await requireAdminAuth(request, env);
       if (denied) return denied;
 
-      const [printful, supaStatus, saspayConn, fxSnapshot] = await Promise.all([
+      const [printful, supaStatus, saspayConn, fxSnapshot, persistedSyncLog] = await Promise.all([
         testPrintfulConnection(env),
         testServerlessSupabaseConnection(env),
         testSasPayConnection(env),
-        getExchangeRates()
+        getExchangeRates(),
+        loadLastPrintfulSyncLog(supabase)
       ]);
 
       return jsonResponse({
         printful: {
           ...printful,
-          lastSync: lastPrintfulSyncLog
+          lastSync: persistedSyncLog
         },
         supabase: supaStatus,
         saspay: {
@@ -1244,12 +1319,15 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       if (!isPrintfulConfigured(env)) {
         return jsonResponse({ error: 'PRINTFUL_API_KEY environment variable is not configured.' }, 400);
       }
-      const targetUrl = 'https://kilniestore.netlify.app/.netlify/functions/printful-webhook';
+      const body: any = await request.json().catch(() => ({}));
+      const customWebhookUrl = typeof body?.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+      const targetUrl = customWebhookUrl || `${resolvePublicBaseUrl(url, env)}/api/webhooks/printful`;
       const reg = await registerPrintfulWebhook(targetUrl, env);
       if (reg.ok) {
         return jsonResponse({
           success: true,
-          message: 'Printful webhook successfully registered for product_synced and order events.',
+          webhookUrl: targetUrl,
+          message: `Printful webhook successfully registered at ${targetUrl} for product_synced and order events.`,
           result: reg.result
         });
       }
@@ -1431,14 +1509,14 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       const syncResult = await fetchPrintfulSyncProducts(env);
       const { syncedCount, products } = await upsertServerlessSyncedProducts(supabase, syncResult.products);
 
-      lastPrintfulSyncLog = {
+      await saveLastPrintfulSyncLog(supabase, {
         timestamp: new Date().toISOString(),
         totalFound: syncResult.totalFound,
         importedCount: syncedCount,
         failedCount: syncResult.failedCount,
         errors: syncResult.errors,
         status: syncResult.failedCount > 0 ? (syncedCount > 0 ? 'partial' : 'failed') : 'success'
-      };
+      });
 
       return jsonResponse({
         success: true,
@@ -1841,7 +1919,7 @@ export async function handleApiRequest(request: Request, env: KilnieEnv): Promis
       const sessionId = 'CHK-' + randomHexUpper(4);
       const paymentReference = 'SAS-' + randomHexUpper(6);
       const idempotencyKey = rawIdempKey || `ord_${Date.now()}_${paymentReference}`;
-      const origin = (env.APP_URL || url.origin).replace(/\/$/, '');
+      const origin = resolvePublicBaseUrl(url, env);
 
       const { data: profileRow } = await supabase
         .from('profiles')
