@@ -1,4 +1,4 @@
-import type { Language, OrderRecord } from '../types';
+import type { Language, OrderRecord } from '../types.js';
 
 export interface EmailEnv {
   RESEND_API_KEY?: string;

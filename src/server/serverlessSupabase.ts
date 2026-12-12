@@ -1,6 +1,6 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../types';
-import type { SyncedProductInput } from './supabaseAdmin';
+import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../types.js';
+import type { SyncedProductInput } from './supabaseAdmin.js';
 
 export interface ServerlessSupabaseEnv {
   SUPABASE_URL?: string;

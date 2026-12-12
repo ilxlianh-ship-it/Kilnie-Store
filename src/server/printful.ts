@@ -1,4 +1,4 @@
-import type { SyncedProductInput } from './supabaseAdmin';
+import type { SyncedProductInput } from './supabaseAdmin.js';
 
 export interface PrintfulEnv {
   PRINTFUL_API_KEY?: string;

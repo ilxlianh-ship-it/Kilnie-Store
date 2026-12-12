@@ -1,6 +1,6 @@
-import type { IncomingMessage, ServerResponse } from 'http';
-import { handlePrintfulWebhookRequest, resolveRuntimeKilnieEnv } from '../../src/server/kilnieApi';
-import { handleVercelNodeRequest } from '../../src/server/vercelAdapter';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { handlePrintfulWebhookRequest, resolveRuntimeKilnieEnv } from '../../src/server/kilnieApi.js';
+import { handleVercelNodeRequest } from '../../src/server/vercelAdapter.js';
 
 export const config = {
   api: {

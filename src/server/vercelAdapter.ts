@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 
 type VercelIncomingMessage = IncomingMessage & {
   rawBody?: string | Buffer;
@@ -42,7 +42,7 @@ async function readRawRequestBody(req: VercelIncomingMessage): Promise<Buffer | 
 function buildWebRequestUrl(req: IncomingMessage): string {
   const protoHeader = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
   const hostHeader = String(
-    req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000'
+    req.headers['x-forwarded-host'] || req.headers.host || 'kilnie-store.vercel.app'
   )
     .split(',')[0]
     .trim();
@@ -67,13 +67,17 @@ export async function toWebRequest(req: VercelIncomingMessage): Promise<Request>
   const headers = new Headers();
 
   for (const [key, value] of Object.entries(req.headers)) {
-    if (value === undefined) continue;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        headers.append(key, String(item));
+    if (!key || key.startsWith(':') || value === undefined) continue;
+    try {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          headers.append(key, String(item));
+        }
+      } else {
+        headers.set(key, String(value));
       }
-    } else {
-      headers.set(key, String(value));
+    } catch {
+      // Ignore invalid header keys forwarded by upstream proxies
     }
   }
 

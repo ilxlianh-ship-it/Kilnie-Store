@@ -10,19 +10,11 @@
   },
   "rewrites": [
     {
-      "source": "/api/webhooks/printful",
-      "destination": "/api/webhooks/printful"
-    },
-    {
-      "source": "/api/webhooks/saspay",
-      "destination": "/api/webhooks/saspay"
-    },
-    {
       "source": "/api",
       "destination": "/api/index?__kilnie_path=/api"
     },
     {
-      "source": "/api/(.*)",
+      "source": "/api/(?!webhooks/printful$|webhooks/saspay$)(.*)",
       "destination": "/api/index?__kilnie_path=/api/$1"
     },
     {

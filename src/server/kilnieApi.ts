@@ -1,6 +1,6 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import type { Product, OrderRecord } from '../types';
-import { getExchangeRates, SupportedCurrency } from './fxRates';
+import type { Product, OrderRecord } from '../types.js';
+import { getExchangeRates, SupportedCurrency } from './fxRates.js';
 import {
   SasPayEnv,
   redactSecretTokens,
@@ -13,7 +13,7 @@ import {
   verifySasPayPayment,
   verifySasPayWebhookSignature,
   formatSasPayAmount
-} from './saspay';
+} from './saspay.js';
 import {
   PrintfulEnv,
   isPrintfulConfigured,
@@ -25,7 +25,29 @@ import {
   fetchPrintfulOrderStatus,
   verifyPrintfulWebhookSignature,
   registerPrintfulWebhook
-} from './printful';
+} from './printful.js';
+import { EmailEnv, isEmailConfigured, sendTransactionalEmail } from './emails.js';
+import {
+  ServerlessAuthEnv,
+  getEnvAdminPasscodeWeb,
+  verifyEnvPasscodeWeb,
+  hashPasswordWeb,
+  verifyPasswordWeb,
+  signAdminTokenWeb,
+  verifyAdminTokenWeb
+} from './serverlessAuth.js';
+import {
+  ServerlessSupabaseEnv,
+  getServerlessSupabaseClient,
+  testServerlessSupabaseConnection,
+  getServerlessStoreSettings,
+  resolveServerlessDiscountPercent,
+  getAllServerlessProducts,
+  getServerlessProductById,
+  upsertServerlessSyncedProducts,
+  mapOrderRow,
+  mapCheckoutSessionRow
+} from './serverlessSupabase.js';
 
 let lastPrintfulSyncLog = {
   timestamp: '',
@@ -87,29 +109,6 @@ async function loadLastPrintfulSyncLog(
   return lastPrintfulSyncLog;
 }
 
-import { EmailEnv, isEmailConfigured, sendTransactionalEmail } from './emails';
-import {
-  ServerlessAuthEnv,
-  getEnvAdminPasscodeWeb,
-  verifyEnvPasscodeWeb,
-  hashPasswordWeb,
-  verifyPasswordWeb,
-  signAdminTokenWeb,
-  verifyAdminTokenWeb
-} from './serverlessAuth';
-import {
-  ServerlessSupabaseEnv,
-  getServerlessSupabaseClient,
-  testServerlessSupabaseConnection,
-  getServerlessStoreSettings,
-  resolveServerlessDiscountPercent,
-  getAllServerlessProducts,
-  getServerlessProductById,
-  upsertServerlessSyncedProducts,
-  mapOrderRow,
-  mapCheckoutSessionRow
-} from './serverlessSupabase';
-
 export interface KilnieEnv
   extends SasPayEnv,
     PrintfulEnv,
@@ -135,8 +134,11 @@ function readRuntimeEnvValue(key: keyof KilnieEnv): string | undefined {
 }
 
 function resolvePublicBaseUrl(requestUrl: URL, env: KilnieEnv): string {
+  const runningOnVercel = typeof process !== 'undefined' && Boolean(process.env?.VERCEL);
   const explicitAppUrl = String(env.APP_URL || '').trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
-  if (explicitAppUrl) return explicitAppUrl;
+  if (explicitAppUrl && !(runningOnVercel && explicitAppUrl.includes('netlify.app'))) {
+    return explicitAppUrl;
+  }
 
   if (requestUrl.protocol === 'https:' && !requestUrl.hostname.includes('localhost')) {
     return requestUrl.origin.replace(/\/+$/, '');
@@ -151,6 +153,10 @@ function resolvePublicBaseUrl(requestUrl: URL, env: KilnieEnv): string {
   const vercelUrl = typeof process !== 'undefined' ? String(process.env?.VERCEL_URL || '').trim() : '';
   if (vercelUrl) {
     return `https://${vercelUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+
+  if (runningOnVercel) {
+    return 'https://kilnie-store.vercel.app';
   }
 
   return requestUrl.origin.replace(/\/+$/, '');

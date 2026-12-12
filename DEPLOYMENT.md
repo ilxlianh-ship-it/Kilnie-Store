@@ -5,8 +5,8 @@
 2. Ensure `src/db/schema.sql` has been executed (this defines all tables, RLS policies, and the `avatars` Storage bucket).
 3. Copy your Project URL (`https://<project-ref>.supabase.co`), `anon` public key, and `service_role` secret key from **Project Settings -> API**.
 4. In **Supabase Auth -> URL Configuration**, update:
-   - **Site URL:** `https://<your-vercel-domain>` (for example, `https://kilniestore.vercel.app`)
-   - **Redirect URLs:** add `https://<your-vercel-domain>/**` (keep your Netlify URL temporarily during cutover if needed)
+   - **Site URL:** `https://kilnie-store.vercel.app` (for example, `https://kilniestore.vercel.app`)
+   - **Redirect URLs:** add `https://kilnie-store.vercel.app/**` (keep your Netlify URL temporarily during cutover if needed)
 
 ## 2. Vercel Deployment Architecture
 KILNIE is configured in `vercel.json` as a Vite frontend + Vercel Serverless Functions application:
@@ -22,7 +22,7 @@ KILNIE is configured in `vercel.json` as a Vite frontend + Vercel Serverless Fun
 Add all variables below in **Vercel -> Project Settings -> Environment Variables** (Production & Preview):
 
 **Server-only variables (NEVER prefix with `VITE_`):**
-- `APP_URL` (`https://<your-vercel-domain>`, e.g. `https://kilniestore.vercel.app`)
+- `APP_URL` (`https://kilnie-store.vercel.app`, e.g. `https://kilniestore.vercel.app`)
 - `PRINTFUL_API_KEY`
 - `PRINTFUL_STORE_ID`
 - `PRINTFUL_WEBHOOK_SECRET` (optional if Printful v1 webhooks do not send HMAC signatures, set if configured)
@@ -45,9 +45,9 @@ Redeploy after saving environment variables so Vite embeds `VITE_SUPABASE_*` and
 
 ## 4. Webhook Registration on Vercel
 Once your Vercel deployment is live:
-- **Printful Webhook URL:** `https://<your-vercel-domain>/api/webhooks/printful`
-  - Open `https://<your-vercel-domain>/admin`, sign in, and click **Register Webhook** (or register `product_synced`, `product_updated`, `product_deleted`, `package_shipped`, `order_created`, `order_canceled`, `order_failed` in Printful).
-- **SasPay Webhook URL:** `https://<your-vercel-domain>/api/webhooks/saspay`
+- **Printful Webhook URL:** `https://kilnie-store.vercel.app/api/webhooks/printful`
+  - Open `https://kilnie-store.vercel.app/admin`, sign in, and click **Register Webhook** (or register `product_synced`, `product_updated`, `product_deleted`, `package_shipped`, `order_created`, `order_canceled`, `order_failed` in Printful).
+- **SasPay Webhook URL:** `https://kilnie-store.vercel.app/api/webhooks/saspay`
   - Events: `transaction.success`, `transaction.failed`, `transaction.cancelled`, `transaction.created`.
   - Save the signing secret into `SASPAY_WEBHOOK_SECRET` on Vercel and redeploy.
 

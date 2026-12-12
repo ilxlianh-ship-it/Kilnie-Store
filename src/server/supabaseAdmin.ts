@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../types';
+import type { Product, ProductVariant, OrderRecord, StoreSettings, CheckoutSessionRecord } from '../types.js';
 
 function sanitizeAndValidateSupabaseUrl(raw: string): { url: string | null; error?: string } {
   const cleaned = raw.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
