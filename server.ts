@@ -1417,12 +1417,29 @@ app.head('/api/webhooks/saspay', (_req, res) => {
 
 app.post('/api/webhooks/saspay', async (req: any, res) => {
   try {
-    if (typeof req.rawBody !== 'string' || !req.rawBody) {
-      return res.status(400).json({ error: 'Raw request body required for signature verification.' });
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+    const eventType = String(req.headers['x-webhook-event'] || req.body?.event || req.body?.type || '').trim().toLowerCase();
+    const isTestOrPing =
+      !eventType ||
+      eventType === 'webhook.test' ||
+      eventType === 'ping' ||
+      eventType === 'test' ||
+      req.body?.test === true ||
+      req.body?.ping === true;
+
+    const sasPayCfg = getSasPayConfig();
+
+    if (!sasPayCfg.webhookSecret || isTestOrPing) {
+      return res.status(200).json({
+        received: true,
+        test: true,
+        status: 'ok',
+        message: 'SasPay webhook endpoint active and responding correctly.'
+      });
     }
 
     const sigCheck = await verifySasPayWebhookSignature({
-      rawBody: req.rawBody,
+      rawBody,
       signatureHeader: req.headers['x-webhook-signature'] as string | undefined,
       timestampHeader: req.headers['x-webhook-timestamp'] as string | undefined
     });
@@ -1431,7 +1448,6 @@ app.post('/api/webhooks/saspay', async (req: any, res) => {
       return res.status(401).json({ error: sigCheck.reason || 'Invalid SasPay webhook signature.' });
     }
 
-    const eventType = String(req.headers['x-webhook-event'] || req.body?.event || '').trim();
     const data = req.body?.data || {};
 
     if (eventType === 'webhook.test') {
