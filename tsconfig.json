@@ -4,7 +4,10 @@
     "experimentalDecorators": true,
     "useDefineForClassFields": false,
     "module": "ESNext",
-    "types": ["node"],
+    "types": [
+      "vite/client",
+      "node"
+    ],
     "lib": [
       "ES2022",
       "DOM",
