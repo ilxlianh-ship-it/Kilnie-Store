@@ -5,8 +5,8 @@
     "useDefineForClassFields": false,
     "module": "ESNext",
     "types": [
-      "vite/client",
-      "node"
+  "node"
+],
     ],
     "lib": [
       "ES2022",
